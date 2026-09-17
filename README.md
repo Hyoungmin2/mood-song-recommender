@@ -1,111 +1,125 @@
-# 무드 노래 추천 (Mood Song Recommender)
+# Mood Song Recommender
 
-기분/날씨/걷는 속도 같은 자연어 문장이나, 좋아하는 곡 제목으로 비슷한 노래를
-추천해주는 개인 프로젝트. Kaggle의 [Spotify Tracks
+A personal project that recommends similar songs from a natural-language
+sentence about mood, weather, or walking pace, or from a song title you
+already like. It's built on Kaggle's [Spotify Tracks
 Dataset](https://www.kaggle.com/datasets/maharshipandya/-spotify-tracks-dataset)
-(오디오 특징 + 장르 라벨이 포함된 곡 약 11만 개)을 기반으로 한다.
+(roughly 110k tracks with audio features and genre labels).
 
-Streamlit으로 만든 웹 앱(`app.py`)이 최종 결과물이고, 그 아래에는 콘텐츠
-기반 추천 엔진, 자연어 상황 파서, 좋아요/스킵 피드백 수집 기능이 있다.
+The final deliverable is a Streamlit web app (`app.py`), built on top of a
+content-based recommendation engine, a natural-language context parser, and
+a like/skip feedback collection feature.
 
-## 주요 기능
+## Key Features
 
-- **곡 기반 추천**: 곡 제목을 입력하면 오디오 특징(danceability, energy,
-  valence, tempo 등)과 장르를 기준으로 가장 비슷한 곡 10개를 추천.
-- **상황 텍스트 기반 추천**: "비 오고 차분함", "신나고 조깅하는 중" 같은
-  자유 문장을 입력하면, 그 문장에서 기분/날씨/걷는 속도를 읽어서 어울리는
-  곡을 추천. 원하는 가수를 같이 입력하면 그 가수의 장르 안에서 찾고, 그
-  가수 본인 곡 중 가장 어울리는 곡을 1위로 고정해서 보여준다.
-- **의미 기반 문장 이해**: 위 상황 텍스트 파서는 미리 정해둔 키워드
-  사전(규칙 기반)뿐 아니라, 한국어 문장 임베딩 모델(`jhgan/ko-sroberta-multitask`)로
-  사전에 없는 표현("장맛비라 꿀꿀하다" 등)도 의미가 비슷한 키워드로 매칭한다
-  (선택 기능 - 아래 설치 방법 참고).
-- **피드백 수집**: 추천 결과마다 좋아요/스킵을 남길 수 있고, 닉네임으로
-  사용자를 가볍게 구분해서 기록한다. 이 데이터는 다음 단계(피드백 기반
-  재랭킹 모델)의 학습 데이터로 쓸 계획.
+- **Song-based recommendation**: Enter a song title and get the 10 most
+  similar songs based on audio features (danceability, energy, valence,
+  tempo, etc.) and genre.
+- **Context-text-based recommendation**: Enter a free-form sentence like
+  "rainy and calm" or "upbeat, going for a jog," and the app reads the
+  mood, weather, or walking pace from that sentence to recommend a
+  matching song. If you also enter a preferred artist, it searches within
+  that artist's genre and pins the best-matching song by that artist as
+  the #1 result.
+- **Semantic sentence understanding**: The context-text parser above uses
+  not only a predefined keyword dictionary (rule-based matching), but also
+  a Korean sentence-embedding model (`jhgan/ko-sroberta-multitask`) to
+  match expressions that aren't in the dictionary (e.g., "gloomy because
+  of the monsoon rain") to semantically similar keywords (optional
+  feature — see installation instructions below).
+- **Feedback collection**: Users can like or skip each recommendation,
+  lightly tracked by nickname. This data is intended as training data for
+  the next stage (a feedback-based re-ranking model).
 
-## 기술 스택
+## Tech Stack
 
-Python, pandas, scikit-learn(StandardScaler, 유클리드 거리 기반 k-NN),
-Streamlit, sentence-transformers(선택 기능).
+Python, pandas, scikit-learn (StandardScaler, Euclidean-distance-based
+k-NN), Streamlit, sentence-transformers (optional feature).
 
-## 프로젝트 구조
+## Project Structure
 
 ```
 stage2/
-├── app.py                          # Streamlit 웹 앱 (최종 UI)
-├── main.py                         # CLI 버전 (앱과 같은 추천 로직 확인용)
-├── build_dataset.py                # Kaggle 원본 CSV -> 정제된 데이터셋
-├── recommend.py                    # 추천 엔진 (곡 기반 / 상황 기반)
-├── context_parser.py               # 자연어 문장 -> 오디오 특징 목표값 변환
-├── calibrate_embedding_threshold.py# 임베딩 매칭 threshold 검증용 스크립트
-├── spotify_client.py               # (선택) Spotify Web API 검색 연동
-├── requirements.txt                # 핵심 의존성
-├── requirements-embedding.txt      # 임베딩 매칭용 선택 의존성 (무거움)
-└── ISSUES.md                       # 개발하면서 겪은 문제/원인/해결 기록
+├── app.py                          # Streamlit web app (final UI)
+├── main.py                         # CLI version (for checking the same recommendation logic as the app)
+├── build_dataset.py                # Kaggle raw CSV -> cleaned dataset
+├── recommend.py                    # Recommendation engine (song-based / context-based)
+├── context_parser.py               # Natural-language sentence -> target audio-feature values
+├── calibrate_embedding_threshold.py# Script for validating the embedding-match threshold
+├── spotify_client.py               # (optional) Spotify Web API search integration
+├── requirements.txt                # Core dependencies
+├── requirements-embedding.txt      # Optional dependencies for embedding-based matching (heavy)
+└── ISSUES.md                       # Log of problems encountered during development, their causes, and fixes
 ```
 
-## 설치 및 실행
+## Setup & Usage
 
-### 1. 데이터셋 준비
+### 1. Prepare the dataset
 
-Kaggle에서 [Spotify Tracks
-Dataset](https://www.kaggle.com/datasets/maharshipandya/-spotify-tracks-dataset)을
-받아서 `data/spotify_tracks_dataset.csv`로 저장한다 (용량 문제로 이 저장소에는
-원본 데이터를 포함하지 않음).
+Download the [Spotify Tracks
+Dataset](https://www.kaggle.com/datasets/maharshipandya/-spotify-tracks-dataset)
+from Kaggle and save it as `data/spotify_tracks_dataset.csv` (the raw
+dataset isn't included in this repo due to its size).
 
 ```
 python3 build_dataset.py
 ```
 
-를 실행하면 `data/stage2_dataset.csv`(정제된 데이터셋)가 생성된다.
+Running this generates the cleaned dataset at `data/stage2_dataset.csv`.
 
-### 2. 의존성 설치
+### 2. Install dependencies
 
 ```
 pip3 install -r requirements.txt
 ```
 
-`requirements.txt`는 임베딩 기반 의미 매칭용 의존성(`sentence-transformers`,
-torch 포함)까지 같이 설치한다 - Streamlit Community Cloud가 이 파일 하나만
-읽기 때문에, 배포 환경에서도 임베딩 기능이 그대로 동작하게 하려고 이렇게
-구성했다. 가볍게만 쓰고 싶으면 `requirements.txt` 맨 아래
-`-r requirements-embedding.txt` 줄을 지우면 된다 (그러면 규칙 기반 키워드
-매칭만 동작, 자동 폴백).
+`requirements.txt` also installs the dependencies needed for
+embedding-based semantic matching (including `sentence-transformers` and
+torch) — this is intentional, since Streamlit Community Cloud only reads
+this one file, and the setup ensures the embedding feature still works in
+the deployed environment. If you'd rather keep things lightweight, just
+delete the `-r requirements-embedding.txt` line at the bottom of
+`requirements.txt` (the app then automatically falls back to rule-based
+keyword matching only).
 
-설치 후 임베딩 threshold를 재검증하고 싶으면:
+If you want to re-validate the embedding threshold after installing:
 
 ```
 python3 calibrate_embedding_threshold.py
 ```
 
-### 3. 실행
+### 3. Run
 
 ```
 streamlit run app.py
 ```
 
-CLI 버전으로 로직만 빠르게 확인하고 싶으면 `python3 main.py`.
+To quickly check just the logic via the CLI version, run `python3 main.py`.
 
-## 개발 히스토리
+## Development History
 
-이 프로젝트는 4단계로 진행했다.
+This project was built in four stages.
 
-1. **stage1**: K-means로 곡 10개를 클러스터링해보는 최소 동작 버전.
-2. **stage2**: 실제 Kaggle 데이터셋으로 콘텐츠 기반 추천 구현. 코사인
-   유사도가 이상치 특성에 휘둘리는 문제, 장르 필터링 부재로 결과가 뒤섞이는
-   문제 등을 발견하고 수정.
-3. **stage3**: Streamlit으로 웹 UI 제작, 좋아요/스킵 피드백 수집 기능 추가.
-4. **stage4**: ML 요소 강화 - 상황 텍스트 파서에 임베딩 기반 의미 매칭 추가
-   (진행), 피드백 기반 재랭킹 모델(예정), stage1 K-means를 취향 클러스터링
-   으로 부활(예정), 정량 평가(예정).
+1. **stage1**: A minimal working version that clusters 10 songs using
+   K-means.
+2. **stage2**: Implemented content-based recommendation on the real
+   Kaggle dataset. Discovered and fixed issues where cosine similarity
+   was skewed by outlier features, and where results were mixed together
+   due to a lack of genre filtering.
+3. **stage3**: Built the Streamlit web UI and added like/skip feedback
+   collection.
+4. **stage4**: Strengthening the ML components — added embedding-based
+   semantic matching to the context-text parser (in progress); a
+   feedback-based re-ranking model (planned); reviving stage1's K-means
+   as taste clustering (planned); quantitative evaluation (planned).
 
-문제를 발견하고, 원인을 확인하고, 해결책을 검토하고, 재검증한 전체 과정은
-[`ISSUES.md`](./ISSUES.md)에 시간순으로 기록해뒀다.
+The full process of discovering problems, identifying root causes,
+evaluating fixes, and re-validating them is logged chronologically in
+[`ISSUES.md`](./ISSUES.md).
 
-## 향후 계획
+## Future Plans
 
-- 좋아요/스킵 피드백으로 학습되는 재랭킹 모델(지도학습)
-- stage1 K-means를 사용자 취향 클러스터링으로 재활용
-- 정량 평가(precision@k 등)
-- Streamlit Community Cloud 배포
+- A re-ranking model (supervised learning) trained on like/skip feedback
+- Reusing stage1's K-means for user-taste clustering
+- Quantitative evaluation (e.g., precision@k)
+- Deployment on Streamlit Community Cloud
