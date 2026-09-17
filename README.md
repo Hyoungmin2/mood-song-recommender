@@ -117,8 +117,32 @@ The full process of discovering problems, identifying root causes,
 evaluating fixes, and re-validating them is logged chronologically in
 [`ISSUES.md`](./ISSUES.md).
 
+## Planned Re-ranking Model (Not Yet Trained)
+
+The like/skip feedback collected through the app is meant to train a
+personalized re-ranking model that sits on top of the current rule-based
+recommendation engine, rather than replacing it.
+
+- **Problem framing**: Binary classification — given a song's audio-feature
+  vector (and the context it was recommended under), predict whether the
+  user will like (1) or skip (0) it.
+- **Features / labels**: The same audio features already used for
+  recommendation (danceability, energy, valence, tempo, etc.) as input;
+  the recorded like/skip as the label.
+- **Training strategy**: Online (incremental) learning — update the
+  existing model's weights with each new batch of feedback instead of
+  retraining from scratch on the full dataset every time, since feedback
+  naturally arrives one click at a time rather than in large batches.
+- **Why it isn't trained yet (cold start)**: Model quality depends more on
+  how many distinct situations (mood/context + artist combinations) the
+  feedback covers than on the raw row count — a handful of situations with
+  many repeated votes is weaker signal than a smaller number of votes
+  spread across many distinct situations. That diversity threshold hasn't
+  been reached yet, so the re-ranking model is intentionally not turned on.
+
 ## Future Plans
 
-- A re-ranking model (supervised learning) trained on like/skip feedback
+- Train and turn on the re-ranking model described above once feedback
+  diversity is sufficient
 - Reusing stage1's K-means for user-taste clustering
 - Quantitative evaluation (e.g., precision@k)
