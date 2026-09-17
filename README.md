@@ -122,4 +122,3 @@ evaluating fixes, and re-validating them is logged chronologically in
 - A re-ranking model (supervised learning) trained on like/skip feedback
 - Reusing stage1's K-means for user-taste clustering
 - Quantitative evaluation (e.g., precision@k)
-- Deployment on Streamlit Community Cloud
