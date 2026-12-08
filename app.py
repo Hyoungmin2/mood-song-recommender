@@ -39,6 +39,7 @@ import streamlit as st
 
 from recommend import SongRecommender
 from context_parser import parse_context
+import reranker
 
 DATASET_PATH = "data/stage2_dataset.csv"
 FEEDBACK_PATH = "feedback.csv"
@@ -138,6 +139,25 @@ T = {
     "skipped_label": {"ko": "🙏 스킵 기록됨", "en": "🙏 Skipped - recorded"},
     "change_vote_button": {"ko": "변경", "en": "Change"},
     "distance_caption": {"ko": "거리 {d:.3f} (작을수록 유사)", "en": "distance {d:.3f} (lower = more similar)"},
+    "rerank_header": {"ko": "🧠 내 취향 기반 재랭킹", "en": "🧠 Personalized re-ranking"},
+    "rerank_caption": {
+        "ko": "좋아요/스킵 피드백으로 학습한 모델로 추천 순서를 다시 매겨요. 상황(무드+아티스트) 다양성이 충분히 쌓여야 켤 수 있어요.",
+        "en": "Re-orders recommendations using a model trained on your like/skip feedback. Unlocks once enough distinct situations have been collected.",
+    },
+    "rerank_toggle_label": {"ko": "내 취향으로 다시 정렬하기", "en": "Re-rank using my taste"},
+    "rerank_locked": {
+        "ko": "🔒 피드백 다양성 {n}/{min} (서로 다른 상황 기준) - 더 모이면 사용할 수 있어요",
+        "en": "🔒 Feedback diversity {n}/{min} distinct situations - unlocks with more",
+    },
+    "rerank_ready": {
+        "ko": "✅ 재랭킹 사용 가능 (서로 다른 상황 {n}개 확보)",
+        "en": "✅ Re-ranking available ({n} distinct situations collected)",
+    },
+    "rerank_applied_note": {
+        "ko": "👍/👎 피드백으로 학습한 모델 기준으로 재정렬됨 (아직 실험 단계 - ISSUES.md 참고)",
+        "en": "Reordered using a model trained on your 👍/👎 feedback (still experimental - see ISSUES.md)",
+    },
+    "like_prob_caption": {"ko": "취향 점수 {p:.0%}", "en": "taste score {p:.0%}"},
 }
 
 
@@ -154,6 +174,17 @@ st.set_page_config(page_title=t("page_title"), page_icon="🎧", layout="centere
 @st.cache_resource(show_spinner="데이터셋 불러오는 중...")
 def load_recommender():
     return SongRecommender(DATASET_PATH)
+
+
+@st.cache_resource(show_spinner=False)
+def get_rerank_model(_dataset_df, feedback_count):
+    """
+    재랭킹 모델을 학습해서 캐싱한다. feedback_count를 캐시 키로 써서,
+    피드백이 늘어나면(새 좋아요/스킵) 자동으로 다시 학습됨. _dataset_df는
+    언더스코어 접두사라 Streamlit이 해싱을 시도하지 않음(데이터프레임은
+    해싱 비용이 큼).
+    """
+    return reranker.train_rerank_model(_dataset_df)
 
 
 @st.cache_data(show_spinner=False)
@@ -290,6 +321,8 @@ def render_result_cards(results, source, context, user_id):
                 max(0.0, min(1.0, 1 - row["distance"] / 3)),
                 text=t("distance_caption", d=row["distance"]),
             )
+            if "like_prob" in row.index and pd.notna(row["like_prob"]):
+                st.caption(t("like_prob_caption", p=row["like_prob"]))
 
             current_vote = st.session_state.get(vote_key)
             if current_vote is None:
@@ -317,6 +350,24 @@ def render_result_cards(results, source, context, user_id):
                         remove_feedback(user_id, source, context, row)
                         st.session_state[vote_key] = None
                         st.rerun()
+
+
+def apply_rerank_if_enabled(results_df, rec):
+    """
+    사이드바 토글이 켜져 있고 조건(reranker.MIN_CONTEXTS)을 만족하면
+    재랭킹을 적용한다. (results_df, applied) 튜플을 반환하고, applied가
+    True면 호출한 쪽에서 "재정렬됨" 안내 문구를 보여줄 수 있음.
+    """
+    if not st.session_state.get("use_rerank"):
+        return results_df, False
+    if not reranker.enough_data_for_rerank(rec.df):
+        return results_df, False
+
+    scaler, model = get_rerank_model(rec.df, count_feedback())
+    if scaler is None:
+        return results_df, False
+
+    return reranker.rerank_results(results_df, rec.df, scaler, model), True
 
 
 with st.sidebar:
@@ -374,6 +425,29 @@ with st.sidebar:
                 help=t("download_help"),
             )
 
+    # --- 2026-12-08 추가: 재랭킹 토글 (조건부 활성화) ---
+    # train_reranker.py 1차 실험에서 상황(context) 다양성이 17개뿐일 때
+    # grouped CV 정확도가 폴드마다 59~71%로 흔들리는 걸 확인함(ISSUES.md
+    # "재랭킹 모델 1차 실험" 참고). 그래서 데이터가 적을 땐 토글 자체를
+    # 못 켜게 막아두고, reranker.MIN_CONTEXTS 이상 쌓여야만 켤 수 있게 함.
+    st.divider()
+    st.subheader(t("rerank_header"))
+    st.caption(t("rerank_caption"))
+    _rec_for_gate = load_recommender()
+    _n_contexts = reranker.count_distinct_contexts(_rec_for_gate.df)
+    _rerank_unlocked = _n_contexts >= reranker.MIN_CONTEXTS
+    if _rerank_unlocked:
+        st.caption(t("rerank_ready", n=_n_contexts))
+    else:
+        st.caption(t("rerank_locked", n=_n_contexts, min=reranker.MIN_CONTEXTS))
+    use_rerank = st.toggle(
+        t("rerank_toggle_label"),
+        value=st.session_state.get("use_rerank", False) and _rerank_unlocked,
+        disabled=not _rerank_unlocked,
+        key="use_rerank_toggle",
+    )
+    st.session_state["use_rerank"] = use_rerank
+
 tab_song, tab_mood = st.tabs([t("tab_song"), t("tab_mood")])
 
 with tab_song:
@@ -398,9 +472,13 @@ with tab_song:
                     chosen_row["track_name"], chosen_row["artists"], top_n=10,
                     lang=st.session_state["lang"],
                 )
+                reranked = False
+                if error is None:
+                    results, reranked = apply_rerank_if_enabled(results, rec)
                 st.session_state["song_results"] = results
                 st.session_state["song_error"] = error
                 st.session_state["song_note"] = note
+                st.session_state["song_reranked"] = reranked
                 st.session_state["song_context"] = (
                     f"song:{chosen_row['track_name']}|artist:{chosen_row['artists']}"
                 )
@@ -410,6 +488,8 @@ with tab_song:
     elif st.session_state.get("song_results") is not None:
         if st.session_state.get("song_note"):
             st.info(st.session_state["song_note"])
+        if st.session_state.get("song_reranked"):
+            st.caption(t("rerank_applied_note"))
         render_result_cards(
             st.session_state["song_results"], "song", st.session_state["song_context"], user_id
         )
@@ -442,10 +522,12 @@ with tab_mood:
             results, note = rec.recommend_by_target(
                 target, top_n=10, artist=artist, lang=st.session_state["lang"]
             )
+            results, reranked = apply_rerank_if_enabled(results, rec)
 
             st.session_state["mood_results"] = results
             st.session_state["mood_note"] = note
             st.session_state["mood_matched"] = matched
+            st.session_state["mood_reranked"] = reranked
             st.session_state["mood_context"] = f"mood:{text}|artist:{artist}"
 
     if st.session_state.get("mood_results") is not None:
@@ -455,6 +537,8 @@ with tab_mood:
             st.write(t("matched_keywords", keywords=", ".join(st.session_state["mood_matched"])))
         if st.session_state.get("mood_note"):
             st.info(st.session_state["mood_note"])
+        if st.session_state.get("mood_reranked"):
+            st.caption(t("rerank_applied_note"))
         render_result_cards(
             st.session_state["mood_results"], "mood", st.session_state["mood_context"], user_id
         )

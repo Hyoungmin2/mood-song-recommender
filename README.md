@@ -45,6 +45,8 @@ stage2/
 ├── build_dataset.py                # Kaggle raw CSV -> cleaned dataset
 ├── recommend.py                    # Recommendation engine (song-based / context-based)
 ├── context_parser.py               # Natural-language sentence -> target audio-feature values
+├── reranker.py                     # Feedback-trained re-ranking model (gated behind feedback diversity)
+├── train_reranker.py               # Offline experiment script for the re-ranking model
 ├── calibrate_embedding_threshold.py# Script for validating the embedding-match threshold
 ├── spotify_client.py               # (optional) Spotify Web API search integration
 ├── requirements.txt                # Core dependencies
@@ -117,11 +119,11 @@ The full process of discovering problems, identifying root causes,
 evaluating fixes, and re-validating them is logged chronologically in
 [`ISSUES.md`](./ISSUES.md).
 
-## Planned Re-ranking Model (Not Yet Trained)
+## Re-ranking Model (Gated by Feedback Diversity)
 
-The like/skip feedback collected through the app is meant to train a
-personalized re-ranking model that sits on top of the current rule-based
-recommendation engine, rather than replacing it.
+The like/skip feedback collected through the app trains a personalized
+re-ranking model (`reranker.py`) that sits on top of the current
+rule-based recommendation engine, rather than replacing it.
 
 - **Problem framing**: Binary classification — given a song's audio-feature
   vector (and the context it was recommended under), predict whether the
@@ -129,16 +131,26 @@ recommendation engine, rather than replacing it.
 - **Features / labels**: The same audio features already used for
   recommendation (danceability, energy, valence, tempo, etc.) as input;
   the recorded like/skip as the label.
-- **Training strategy**: Online (incremental) learning — update the
-  existing model's weights with each new batch of feedback instead of
-  retraining from scratch on the full dataset every time, since feedback
-  naturally arrives one click at a time rather than in large batches.
-- **Why it isn't trained yet (cold start)**: Model quality depends more on
-  how many distinct situations (mood/context + artist combinations) the
-  feedback covers than on the raw row count — a handful of situations with
-  many repeated votes is weaker signal than a smaller number of votes
-  spread across many distinct situations. That diversity threshold hasn't
-  been reached yet, so the re-ranking model is intentionally not turned on.
+- **A first experiment** (see `train_reranker.py` and `ISSUES.md`) trained
+  a logistic regression model and evaluated it with grouped cross-validation
+  (feedback from the same mood/artist situation is never split across
+  train and test, to avoid an inflated score). At 17 distinct situations,
+  it already beat a majority-class baseline (62.7% vs. 38.3% accuracy,
+  AUC 0.72), but fold-to-fold accuracy still swung between 59% and 71%.
+- **Gated in the app**: Because of that swing, the app's "re-rank using my
+  taste" toggle in the sidebar stays locked until feedback covers at least
+  `reranker.MIN_CONTEXTS` (currently 25) distinct mood/artist situations.
+  Below that, the toggle is disabled and recommendations are unaffected;
+  above it, the toggle unlocks and re-orders results by the model's
+  predicted like-probability. The model retrains automatically as new
+  feedback comes in.
+- **Training strategy going forward**: Online (incremental) learning —
+  update the existing model's weights with each new batch of feedback
+  instead of retraining from scratch on the full dataset every time, since
+  feedback naturally arrives one click at a time rather than in large
+  batches. The current implementation retrains from scratch on each
+  feedback-count change, which is cheap at this data size; incremental
+  updates are a later optimization once the dataset grows.
 
 ## Future Plans
 
