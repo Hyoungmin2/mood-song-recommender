@@ -243,23 +243,50 @@ def _semantic_matches(text, exclude_keywords, lang="ko"):
     return results
 
 
-def parse_context(text, df, use_embedding=True, lang="ko"):
+def parse_context(text, df, use_embedding=True, use_llm=False, lang="ko"):
     """
     문장에서 키워드를 찾아 데이터셋 평균 기준으로 조정된 목표 특징 벡터를 만든다.
     df: 오디오 특징 평균을 계산할 기준 데이터셋 (보통 stage2_dataset.csv)
     use_embedding: True면 1단계(substring) 이후 2단계(임베딩 의미 매칭)도
         시도한다. sentence-transformers가 설치 안 돼있으면 자동으로 1단계
         결과만 반환(에러 없이 조용히 폴백 - 기존 동작 그대로 보존).
-    lang: "en"이면 임베딩 매칭 라벨의 안내 문구만 영어로 바꿈(2026-08-31
+    use_llm: True면 1단계(substring) 매칭 전에 LLM(Anthropic API,
+        llm_normalizer.py 참고)으로 문장을 한 번 "정규화"해서 표준 표현으로
+        바꿔 써보고, 그 결과도 같이 1단계 substring 매칭 대상에 포함시킨다.
+        예: "장맛비라 꿀꿀하다" -> LLM이 "비가 와서 기분이 우울해" 같은
+        문장을 추가로 만들어주면 "우울" 키워드가 1단계에서 바로 잡힘.
+        ANTHROPIC_API_KEY가 없거나 호출이 실패하면 조용히 건너뛰고 원문만
+        사용함(기존 동작과 100% 동일 - 2단계 임베딩과 같은 폴백 패턴).
+        2단계(임베딩)는 이미 계산된(calibrate_embedding_threshold.py로
+        실측한) threshold가 원문 단일 문장 기준이라, LLM 정규화 문장을
+        섞지 않고 원문(text) 그대로에만 적용함.
+    lang: "en"이면 임베딩/LLM 매칭 라벨의 안내 문구만 영어로 바꿈(2026-08-31
         영어 UI 토글 추가 - _semantic_matches 참고). 1단계 substring
         매칭은 원래 키워드를 그대로 보여주므로 lang과 무관하게 항상 동일.
     반환: dict {feature_name: target_value}, 그리고 매칭된 키워드 리스트
-        (임베딩으로 매칭된 항목은 "키워드(의미유사 0.xx, 예문:'...')" 형식으로 구분 표시)
+        (임베딩으로 매칭된 항목은 "키워드(의미유사 0.xx, 예문:'...')",
+        LLM으로 매칭된 항목은 "키워드(LLM정규화:'...')" 형식으로 구분 표시)
     """
     baseline = df[FEATURE_COLS].mean().to_dict()
     target = baseline.copy()
     matched = []
     matched_raw_keywords = set()
+
+    # 0단계(2026-12-09 추가, 선택적): LLM 정규화. 실패해도 조용히 원문으로
+    # 폴백하므로 use_llm=True여도 키/네트워크가 없으면 아래부터는 기존
+    # 동작과 완전히 동일함(회귀 없음). 자세한 설계 의도는 llm_normalizer.py
+    # 상단 docstring과 ISSUES.md 참고.
+    llm_text = None
+    if use_llm:
+        try:
+            from llm_normalizer import normalize_with_llm
+            llm_text = normalize_with_llm(text)
+        except ImportError:
+            llm_text = None
+        if llm_text == text:
+            llm_text = None  # 바뀐 게 없으면 굳이 구분 표시할 필요 없음
+
+    search_text = text if not llm_text else f"{text} {llm_text}"
 
     # 1단계: 기존 substring 매칭
     # 2026-08-31 수정: "바람"/"시원"처럼 delta가 완전히 같은 동의어
@@ -277,7 +304,7 @@ def parse_context(text, df, use_embedding=True, lang="ko"):
     # 전부 모은 뒤, 다른 매칭된 키워드에 완전히 포함되는(더 짧은) 키워드는
     # 제외하고 더 길고 구체적인 키워드만 남김 - "신비"가 매칭됐으면 그 안에
     # 포함된 "비"는 별도로 세지 않음.
-    raw_matches = [keyword for keyword in KEYWORD_RULES if keyword in text]
+    raw_matches = [keyword for keyword in KEYWORD_RULES if keyword in search_text]
     filtered_matches = [
         keyword for keyword in raw_matches
         if not any(keyword != other and keyword in other for other in raw_matches)
@@ -286,7 +313,14 @@ def parse_context(text, df, use_embedding=True, lang="ko"):
     applied_concept_keys = set()
     for keyword in filtered_matches:
         adjustments = KEYWORD_RULES[keyword]
-        matched.append(keyword)
+        # 원문에는 없고 LLM이 추가한 표현을 통해서만 잡힌 키워드는 디버깅/
+        # 투명성을 위해 2단계 임베딩 매칭과 같은 방식으로 출처를 표시함.
+        came_from_llm = llm_text and keyword not in text and keyword in llm_text
+        if came_from_llm:
+            label = f"{keyword} (LLM normalized: '{llm_text}')" if lang == "en" else f"{keyword}(LLM정규화:'{llm_text}')"
+        else:
+            label = keyword
+        matched.append(label)
         matched_raw_keywords.add(keyword)
         concept_key = tuple(sorted(adjustments.items()))
         if concept_key not in applied_concept_keys:

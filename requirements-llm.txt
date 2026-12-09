@@ -1,0 +1,10 @@
+# context_parser.py의 LLM 기반 문장 정규화(llm_normalizer.py)용 - 선택 사항.
+# 안 깔아도 앱은 정상 동작함(use_llm=False가 기본값이고, 이 패키지/키가
+# 없으면 자동으로 LLM 단계를 건너뛰고 기존 규칙 기반 + 임베딩 매칭만 사용).
+#
+# 설치 (실제 Mac 터미널에서 직접):
+#   pip3 install -r requirements-llm.txt
+#
+# 설치 후 .env에 ANTHROPIC_API_KEY를 설정하고(.env.example 참고)
+# test_llm_normalizer.py를 한 번 실행해서 실제로 잘 동작하는지 확인하세요.
+anthropic>=0.40.0
