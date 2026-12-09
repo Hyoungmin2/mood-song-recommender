@@ -1720,3 +1720,127 @@ the deployed app (package present, key absent) and the toggle stays
 correctly locked - no behavior change for visitors until the key is
 configured. Once the key is added, visitors can toggle it on the same way
 re-ranking is toggled on.
+
+## LLM normalization: error-handling tests, a full-pipeline eval harness, and README docs (2026-12-09)
+
+Follow-up to the app.py toggle work above, covering three things: proving
+the "LLM failure doesn't break the app" claim with tests rather than just
+code review, building an evaluation harness for the full mood-matching
+pipeline (not just `normalize_with_llm()` in isolation), and writing up
+the feature in README.md.
+
+**`test_llm_error_handling.py` (new)**
+
+Mocks the `groq.Groq` client to fail in eight different ways - rate limit
+(429), connection error, internal server error (500), a timeout, a
+completely generic/unexpected exception, an empty-string response, a
+`None` response, and a response with an empty `choices` list - plus
+missing-package and missing-key cases. For every one of these,
+`normalize_with_llm()` is asserted to return `None` rather than raise.
+
+More importantly, a second test asserts something stronger than "doesn't
+crash": for each failure mode, `context_parser.parse_context(text,
+df, use_llm=True)` is asserted to return output *identical* (both the
+matched-keywords list and the target feature dict) to
+`parse_context(text, df, use_llm=False)`. This is the actual claim this
+feature has been making since it was first designed ("the LLM step has
+zero effect when it fails") - previously backed only by reading the
+`try/except Exception` block in `normalize_with_llm()`, now backed by 20
+passing test cases. All mocked, no real network/API key needed, so this
+runs anywhere (verified in the cloud sandbox used for app.py testing).
+
+**`test_llm_pipeline_eval.py` (new)**
+
+A broader, real-API evaluation of the full pipeline
+(`parse_context` → `recommend_by_target`), as opposed to
+`test_llm_normalizer.py`'s narrower scope (`normalize_with_llm()` alone,
+on paraphrases specifically chosen to contain no direct keyword). 18
+cases split into two groups:
+
+- 11 "keyword matching" cases with an expected keyword set: direct
+  matches, paraphrases needing the LLM rewrite, a typo case, slang, mixed
+  Korean/English, a documented known limitation (negation - substring
+  matching has no concept of "not," so "not sad" still matches "sad," on
+  purpose kept as a regression-detection case rather than silently wrong),
+  and a >300-character input specifically checking that
+  `llm_normalizer.MAX_INPUT_CHARS` truncation (applied only to what the
+  LLM sees) doesn't affect rule-based substring matching against the full,
+  untruncated original text.
+- 7 "robustness" cases with no expected keyword (gibberish, whitespace,
+  English-only input x2, special characters only, a prompt-injection
+  attempt, a semantic-only case) - these only assert no exception and a
+  valid, non-empty recommendation result.
+
+Harness mechanics (fixtures, parametrization, assertions) were dry-run
+with a stubbed `normalize_with_llm()` in the cloud sandbox and all 18
+passed, confirming the test structure itself is sound. The real run
+against the live Groq API requires network access this sandbox doesn't
+have, so that's the next thing to run locally
+(`pip3 install pytest` once, then
+`pytest -v test_llm_pipeline_eval.py -k test_keyword_matching` for the
+headline pass-rate number, `-k test_robustness_no_crash` for the
+robustness-only count).
+
+**README.md**
+
+Added a "LLM-Based Query Normalization" section: the pipeline (input →
+optional LLM rewrite → rule-based matching → embedding matching →
+recommendation), why the LLM only rewrites text rather than setting
+feature deltas directly (bounded blast radius on hallucination), why Groq,
+how the toggle is gated, and a summary of what the two new test files
+verify. Also updated "Project Structure" and "Setup & Usage" to list the
+new files/dependency. The evaluation-results line is left as a visible
+TODO until the real `test_llm_pipeline_eval.py` run's pass rate is
+available.
+
+**Not yet done**: verifying `.env` / the Groq API key were never committed
+to git history. `.gitignore` already excludes `.env` and `git ls-files`
+confirms it isn't currently tracked, but a deeper history scan
+(`git log --all -- .env`, `git log --all -S'gsk_'`) kept crashing with a
+"Bus error" when run through the remote-device shell used for this
+session's file deployments - possibly the same intermittent issue noted
+earlier in this log on a `git status` call, but more persistent this time.
+Deferred to running those two commands directly in a real terminal instead
+of chasing the sandbox issue further.
+
+## LLM normalization: full-pipeline evaluation results (2026-12-09)
+
+Ran `test_llm_pipeline_eval.py` (added above) against the live Groq API for
+the first time, from a real terminal (`python3 -m pytest`, Python 3.9.0,
+pytest 8.4.2, macOS):
+
+```
+python3 -m pytest -v test_llm_pipeline_eval.py -k test_keyword_matching
+=> 11 passed, 7 deselected in 102.49s (0:01:42)
+
+python3 -m pytest -v test_llm_pipeline_eval.py -k test_robustness_no_crash
+=> 7 passed, 11 deselected in 34.44s
+```
+
+**Result: 11/11 (100%) keyword-matching cases passed, 7/7 (100%)
+robustness cases passed.** No failures on the first run - no prompt
+changes were needed this time.
+
+Of note among the 11 keyword-matching passes: four of them
+(`paraphrase_exercise`, `paraphrase_rainy_gloomy`, `paraphrase_breeze`,
+`slang_sad`) contain no literal keyword from `KEYWORD_RULES` at all, so
+they could only have passed through the LLM rewrite (or, in principle,
+the embedding stage, since both run together in this eval to match real
+app behavior) - this is the first time the LLM-dependent path has been
+validated end-to-end (parse_context -> recommend_by_target) rather than
+just `normalize_with_llm()` in isolation (see the earlier
+`test_llm_normalizer.py` entries, 19/22 on paraphrase-only cases). The
+`long_input_truncation_safety` case (>300 characters, with the "비"
+keyword placed at the very end) also passed, confirming that
+`llm_normalizer.MAX_INPUT_CHARS` truncation - which only affects what the
+LLM itself sees - doesn't interfere with rule-based substring matching
+against the full, untruncated original text.
+
+Updated `README.md`'s "LLM-Based Query Normalization" section with these
+numbers (previously left as a TODO placeholder pending this run).
+
+This result, combined with the error-handling tests (20/20, previous
+entry) and the original `normalize_with_llm()`-only evaluation (19/22),
+rounds out the test coverage for this feature: isolated normalization
+behavior, full-pipeline behavior on real inputs, and behavior when the
+API fails.

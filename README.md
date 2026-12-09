@@ -27,6 +27,13 @@ a like/skip feedback collection feature.
   match expressions that aren't in the dictionary (e.g., "gloomy because
   of the monsoon rain") to semantically similar keywords (optional
   feature — see installation instructions below).
+- **LLM-assisted query normalization**: An optional sidebar toggle rewrites
+  free-form input through an LLM (Groq) into the dictionary's standard
+  vocabulary before rule-based matching runs, extending coverage to
+  paraphrases, typos, and slang the fixed keyword list and embedding
+  threshold alone would miss. See
+  [LLM-Based Query Normalization](#llm-based-query-normalization) below for
+  the design and evaluation.
 - **Feedback collection**: Users can like or skip each recommendation,
   lightly tracked by nickname. This data trains the re-ranking model
   described below, which only activates once enough distinct situations
@@ -35,7 +42,8 @@ a like/skip feedback collection feature.
 ## Tech Stack
 
 Python, pandas, scikit-learn (StandardScaler, Euclidean-distance-based
-k-NN), Streamlit, sentence-transformers (optional feature).
+k-NN), Streamlit, sentence-transformers (optional feature), Groq API
+(optional feature).
 
 ## Project Structure
 
@@ -46,12 +54,17 @@ stage2/
 ├── build_dataset.py                # Kaggle raw CSV -> cleaned dataset
 ├── recommend.py                    # Recommendation engine (song-based / context-based)
 ├── context_parser.py               # Natural-language sentence -> target audio-feature values
+├── llm_normalizer.py                # Optional LLM-based query normalization (Groq)
 ├── reranker.py                     # Feedback-trained re-ranking model (gated behind feedback diversity)
 ├── train_reranker.py               # Offline experiment script for the re-ranking model
 ├── calibrate_embedding_threshold.py# Script for validating the embedding-match threshold
 ├── spotify_client.py               # (optional) Spotify Web API search integration
+├── test_llm_normalizer.py          # Validates normalize_with_llm() against real paraphrase inputs
+├── test_llm_error_handling.py      # Validates graceful fallback when the Groq API fails
+├── test_llm_pipeline_eval.py       # End-to-end evaluation of the full mood-matching pipeline
 ├── requirements.txt                # Core dependencies
 ├── requirements-embedding.txt      # Optional dependencies for embedding-based matching (heavy)
+├── requirements-llm.txt            # Optional dependencies for LLM-based query normalization
 └── ISSUES.md                       # Log of problems encountered during development, their causes, and fixes
 ```
 
@@ -77,13 +90,18 @@ pip3 install -r requirements.txt
 ```
 
 `requirements.txt` also installs the dependencies needed for
-embedding-based semantic matching (including `sentence-transformers` and
-torch) — this is intentional, since Streamlit Community Cloud only reads
-this one file, and the setup ensures the embedding feature still works in
-the deployed environment. If you'd rather keep things lightweight, just
-delete the `-r requirements-embedding.txt` line at the bottom of
-`requirements.txt` (the app then automatically falls back to rule-based
-keyword matching only).
+embedding-based semantic matching (`sentence-transformers` and torch) and
+for LLM-based query normalization (`groq`) — this is intentional, since
+Streamlit Community Cloud only reads this one file, and the setup ensures
+both optional features still work in the deployed environment. If you'd
+rather keep things lightweight, delete the `-r requirements-embedding.txt`
+and/or `-r requirements-llm.txt` lines at the bottom of `requirements.txt`
+(the app automatically falls back to rule-based keyword matching only for
+whichever one you remove).
+
+To actually use LLM-based normalization (locally or when deployed), also
+set a `GROQ_API_KEY` — see
+[LLM-Based Query Normalization](#llm-based-query-normalization) below.
 
 If you want to re-validate the embedding threshold after installing:
 
@@ -112,10 +130,11 @@ This project was built in four stages.
 3. **stage3**: Built the Streamlit web UI and added like/skip feedback
    collection.
 4. **stage4**: Strengthening the ML components — added embedding-based
-   semantic matching to the context-text parser (in progress); trained a
-   feedback-based re-ranking model and gated it behind a feedback-diversity
-   threshold (see below); reviving stage1's K-means as taste clustering
-   (planned); quantitative evaluation (planned).
+   semantic matching to the context-text parser; trained a feedback-based
+   re-ranking model and gated it behind a feedback-diversity threshold (see
+   below); added an optional LLM-based query normalization step in front of
+   the rule-based matcher (see below); reviving stage1's K-means as taste
+   clustering (planned); broader quantitative evaluation (planned).
 
 The full process of discovering problems, identifying root causes,
 evaluating fixes, and re-validating them is logged chronologically in
@@ -153,6 +172,68 @@ rule-based recommendation engine, rather than replacing it.
   batches. The current implementation retrains from scratch on each
   feedback-count change, which is cheap at this data size; incremental
   updates are a later optimization once the dataset grows.
+
+## LLM-Based Query Normalization
+
+The context-text parser matches free-form input against a fixed Korean
+keyword dictionary (plus an embedding-based semantic fallback — see above).
+Both of those still miss paraphrases, typos, and slang that are too far
+from both the literal keyword list and the embedding model's calibrated
+threshold. `llm_normalizer.py` adds an optional third stage in front of
+those two that rewrites the input into the dictionary's own vocabulary
+using an LLM, so the existing matching logic can pick it up unchanged.
+
+- **Pipeline**: user input → (optional) LLM rewrite into standard
+  vocabulary → rule-based substring matching (now sees both the original
+  text and the LLM's rewrite) → embedding-based semantic matching (sees
+  only the original text, since its threshold was calibrated against
+  single natural sentences) → target audio-feature vector → recommendation.
+- **Design rationale — LLM as translator, not decision-maker**: the LLM
+  never sets audio-feature deltas directly. It only rewrites text, and
+  that rewrite still has to land on a real dictionary entry to have any
+  effect. This bounds the damage a hallucinated or malformed LLM response
+  can do: the worst case is "no match found," falling back to the dataset
+  average, never a corrupted or nonsensical target feature vector. The
+  rest of the pipeline (keyword deltas, embedding threshold) stays fully
+  deterministic and auditable.
+- **Why Groq**: this step only has to rewrite a short sentence into
+  existing vocabulary, which doesn't need a large, expensive model. Groq
+  hosts open-weight models with a free tier that needs no card on file
+  (exceeding the free rate limit returns a 429, not a bill). An Anthropic
+  API based version was the first implementation (see `ISSUES.md`), but
+  it required a minimum prepaid credit purchase, which wasn't worth it
+  for a task this lightweight.
+- **Toggle and gating**: a sidebar toggle ("Normalize with LLM") turns this
+  step on for the "Find by mood" tab, off by default. It's enabled only
+  when `llm_normalizer.is_llm_available()` returns true — the `groq`
+  package is installed and `GROQ_API_KEY` is set — rather than behind a
+  data-volume threshold like the re-ranking toggle, since this feature has
+  no cold-start problem: it's either configured or it isn't.
+- **Graceful degradation, verified not assumed**: every failure mode
+  (missing package, missing key, rate limiting, connection errors, server
+  errors, timeouts, empty or malformed responses) is caught inside
+  `normalize_with_llm()` and turned into a plain `None`, so the parser
+  falls back to rule-based + embedding matching only. `test_llm_error_handling.py`
+  mocks every one of those failure modes and asserts something stronger
+  than "doesn't crash": with the LLM call failing, `parse_context(use_llm=True)`
+  produces output that is *identical* to `parse_context(use_llm=False)` —
+  i.e., a broken or unreachable LLM has zero effect on the app's behavior,
+  not just "no crash."
+- **Evaluation**: `test_llm_pipeline_eval.py` runs the full pipeline
+  (`parse_context` → `recommend_by_target`) against a mix of direct
+  keyword matches, paraphrases that need the LLM rewrite, typos, slang,
+  mixed-language input, a long input (to check the 300-character
+  truncation inside `llm_normalizer.py` doesn't break direct keyword
+  matching on the untruncated original text), a known limitation
+  (negation — substring matching has no notion of "not," so "not sad"
+  still matches "sad"; documented rather than silently wrong), and
+  robustness-only cases (gibberish, English-only input, a prompt-injection
+  attempt) that aren't expected to match anything but must not crash.
+  **Result (run against the live Groq API, 2026-12-09): 11/11 (100%)
+  keyword-matching cases passed, 7/7 (100%) robustness cases passed** —
+  including the paraphrases that only resolve through the LLM rewrite
+  (exercise, rainy/gloomy, breeze, slang-for-sad) and the long-input
+  truncation-safety case. See `ISSUES.md` for the full run output.
 
 ## Future Plans
 
