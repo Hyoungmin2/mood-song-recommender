@@ -11,3 +11,10 @@ streamlit>=1.32.0
 # requirements.txt를 하면 이제 이 무거운 의존성도 같이 받게 됨 - 가볍게만
 # 쓰고 싶으면 이 줄을 지우면 됨(그러면 규칙 기반 매칭만 동작, 자동 폴백).
 -r requirements-embedding.txt
+
+# LLM 기반 문장 정규화(llm_normalizer.py, groq) - 같은 이유로 여기 포함시켜서
+# 배포된 앱에서도 사이드바 토글이 활성화되게 함(2026-12-09). groq 패키지만
+# 설치되고 GROQ_API_KEY가 없으면 토글은 여전히 잠긴 상태로 남으므로, 실제로
+# 쓰려면 Streamlit Community Cloud의 앱 설정 -> Secrets에 GROQ_API_KEY를
+# 추가로 등록해야 함(.env는 배포에 올라가지 않음 - .gitignore 처리됨).
+-r requirements-llm.txt

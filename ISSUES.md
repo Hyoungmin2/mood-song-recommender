@@ -1694,3 +1694,29 @@ configured or a call fails) is preserved through the new UI layer.
 Deployed via the established `device_commit_files` + `md5sum` verification
 pattern - all three files (`app.py`, `llm_normalizer.py`, `context_parser.py`)
 matched on the first attempt this time.
+
+## LLM normalization: enabled on the deployed app, not just locally (2026-12-09)
+
+Decided to make the LLM normalization toggle usable on the deployed
+Streamlit Community Cloud app, not only in local development.
+
+Streamlit Community Cloud reads a single `requirements.txt` at deploy time
+and does not read a local `.env` file at all. Up to this point,
+`requirements-llm.txt` (the `groq` package) was deliberately left out of
+`requirements.txt` - same reasoning as the earlier "experimental, not wired
+into the app" state, so the deployed app wouldn't even attempt to import
+`groq`.
+
+Changed `requirements.txt` to add `-r requirements-llm.txt`, the same
+pattern already used for `requirements-embedding.txt`. This alone is not
+enough to unlock the toggle on the deployed app, though - `GROQ_API_KEY`
+also has to be set as a Streamlit Cloud "Secret" (Settings -> Secrets) for
+that specific app, since Secrets is the only place Streamlit Cloud reads
+environment variables from; it does not read `.env` from the repo (and
+`.env` is gitignored anyway, so it wouldn't be there even if it did).
+
+Until that Secret is added, `is_llm_available()` still returns `False` on
+the deployed app (package present, key absent) and the toggle stays
+correctly locked - no behavior change for visitors until the key is
+configured. Once the key is added, visitors can toggle it on the same way
+re-ranking is toggled on.
