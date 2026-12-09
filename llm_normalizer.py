@@ -1,5 +1,5 @@
 """
-자유 텍스트를 LLM(Anthropic API)으로 "정규화"해서, 기존 규칙 기반 키워드
+자유 텍스트를 LLM(Groq API)으로 "정규화"해서, 기존 규칙 기반 키워드
 매칭(KEYWORD_RULES)이 더 잘 잡을 수 있는 표현으로 바꿔주는 선택적 전처리 단계.
 
 --- 설계 의도 ---
@@ -12,17 +12,28 @@ LLM은 그 로직에 끼어들어 특징값을 직접 정하지 않고, 오직 "
 이렇게 분리하는 이유:
   - 특징 매핑(어떤 표현이 danceability/energy/valence를 얼마나 바꾸는지)은
     여전히 사람이 정하고 검증한 결정론적 규칙이라, LLM이 엉뚱한 소리를
-    해도(환각) 최악의 경우 "매칭 안 됨"으로 끝나지 1절대 터무니없는 특징값이
+    해도(환각) 최악의 경우 "매칭 안 됨"으로 끝나지 절대 터무니없는 특징값이
     나오지 않는다.
   - 기존 1단계/2단계와 동일한 "실패하면 조용히 원문 그대로 폴백" 패턴을
-    그대로 따른다: anthropic 패키지 미설치, API 키 미설정, 네트워크 실패,
+    그대로 따른다: groq 패키지 미설치, API 키 미설정, 네트워크 실패,
     타임아웃, 레이트리밋 등 어떤 이유로든 실패하면 None을 반환하고, 상위
     (context_parser.parse_context)는 LLM 없이 기존 로직만으로 계속 동작한다.
     즉 이 파일이 아예 없어도, 혹은 API 키를 설정하지 않아도 기존 동작은
     100% 그대로 보존된다.
 
+--- 왜 Anthropic이 아니라 Groq인가 (2026-12-09) ---
+처음엔 Anthropic API(claude-haiku-4-5)로 설계했는데, 실제로 쓰려면 최소
+$5 선불 크레딧 결제가 필요했음. 이 작업은 "짧은 문장 하나를 표준 표현으로
+바꿔 말해주는" 가벼운 작업이라 굳이 유료로 할 필요가 없다고 판단해서,
+카드 등록 없이 무료로 쓸 수 있는 Groq API(OpenAI 호환, Llama 계열 오픈소스
+모델)로 바꿈. 무료 한도를 넘겨도 과금되는 게 아니라 429 에러만 돌아옴
+(Groq 공식 문서 확인함 - ISSUES.md 참고). 로직/인터페이스(normalize_with_llm
+함수 시그니처, 반환값, 실패 시 폴백 방식)는 전혀 바뀌지 않았고 내부 구현만
+교체됨.
+
 --- 사용법 ---
-.env 파일에 ANTHROPIC_API_KEY를 설정하면 활성화된다 (.env.example 참고).
+.env 파일에 GROQ_API_KEY를 설정하면 활성화된다 (.env.example 참고,
+console.groq.com에서 무료로 발급 가능).
 키가 없으면 normalize_with_llm()은 그냥 None을 반환한다.
 """
 import os
@@ -31,11 +42,11 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# 저렴하고 빠른 모델 사용 - 이 단계는 "표현 바꿔 말하기" 정도의 단순 작업이라
-# 비싼 모델이 필요 없음. Anthropic이 모델을 교체/폐기하면 여기만 바꾸면 됨.
-LLM_MODEL_NAME = "claude-haiku-4-5"
+# 작고 빠른 모델 사용 - 이 단계는 "표현 바꿔 말하기" 정도의 단순 작업이라
+# 크고 비싼 모델이 필요 없음. Groq가 모델을 교체/폐기하면 여기만 바꾸면 됨.
+LLM_MODEL_NAME = "llama-3.1-8b-instant"
 
-# 사용자 입력이 비정상적으로 길 경우를 대비한 안전장치 (비용/오남용 방지).
+# 사용자 입력이 비정상적으로 길 경우를 대비한 안전장치 (오남용 방지).
 MAX_INPUT_CHARS = 300
 
 SYSTEM_PROMPT = """너는 한국어 문장을 다른 말로 설명하지 않고, 아래 "표준 표현 목록"에 있는 단어를 써서 다시 표현해주는 번역기 역할만 한다.
@@ -74,11 +85,11 @@ def normalize_with_llm(text, api_key=None, timeout=10.0):
         return None
 
     try:
-        import anthropic
+        from groq import Groq
     except ImportError:
         return None
 
-    key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+    key = api_key or os.environ.get("GROQ_API_KEY")
     if not key:
         return None
 
@@ -86,16 +97,18 @@ def normalize_with_llm(text, api_key=None, timeout=10.0):
 
     try:
         concepts = _canonical_concepts()
-        client = anthropic.Anthropic(api_key=key)
-        response = client.messages.create(
+        client = Groq(api_key=key)
+        response = client.chat.completions.create(
             model=LLM_MODEL_NAME,
             max_tokens=60,
             temperature=0,
-            system=SYSTEM_PROMPT.format(concepts=", ".join(concepts)),
-            messages=[{"role": "user", "content": truncated}],
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT.format(concepts=", ".join(concepts))},
+                {"role": "user", "content": truncated},
+            ],
             timeout=timeout,
         )
-        normalized = response.content[0].text.strip()
+        normalized = response.choices[0].message.content.strip()
         return normalized or None
     except Exception:
         # 네트워크 에러, 레이트리밋, 타임아웃, 응답 형식 이상 등 - 전부
@@ -104,7 +117,7 @@ def normalize_with_llm(text, api_key=None, timeout=10.0):
 
 
 if __name__ == "__main__":
-    # 수동 점검용: ANTHROPIC_API_KEY가 .env에 설정돼 있어야 실제로 호출됨.
+    # 수동 점검용: GROQ_API_KEY가 .env에 설정돼 있어야 실제로 호출됨.
     samples = [
         "장맛비라 꿀꿀하다",
         "오늘 저녁 뭐 먹을지 고민중이야",

@@ -1479,3 +1479,64 @@ use_embedding=True, use_llm=False, lang="ko")`):
 확인하고, 결과가 괜찮으면 그때 `app.py`에 재랭킹 토글과 비슷한 방식으로
 연결할지 결정하기로 함. 지금은 `use_llm` 기본값이 `False`라 앱 동작에는
 아무 영향 없음.
+
+## LLM 정규화 단계: Anthropic API에서 Groq API로 전환 (2026-12-09)
+
+### 배경
+
+바로 전 항목에서 Anthropic API(claude-haiku-4-5)로 llm_normalizer.py를
+구현했는데, 실제로 쓰려니 console.anthropic.com에서 최소 $5 선불 크레딧
+결제가 필요했음. "짧은 문장 하나를 표준 표현으로 바꿔 말해주는" 가벼운
+작업에 굳이 돈을 들일 필요는 없다고 판단해서, 무료로 쓸 수 있는 대안을
+찾아보기로 함.
+
+### 조사
+
+Groq API를 추천받아서 공식 문서로 사실 확인부터 함
+(console.groq.com/docs):
+
+- `rate-limits` 문서: 무료 티어 한도(RPM/RPD 등)를 넘으면 과금되는 게
+  아니라 `429 Too Many Requests` 에러만 반환됨 - "실수로 많이 호출해도
+  요금 안 나온다"는 말이 맞는 것으로 확인.
+- `billing-faqs` 문서: 유료(Developer) 티어로 업그레이드할 때만 결제
+  수단이 필요함 - Free 티어 자체는 결제 수단 없이 가입 가능.
+- `openai` 문서: Groq API는 OpenAI 클라이언트 라이브러리와 "거의" 호환됨
+  (`base_url`만 `https://api.groq.com/openai/v1`로 바꾸면 됨). 다만 실제
+  구현은 Groq 공식 파이썬 패키지(`groq`)의 quickstart 예제를 그대로
+  따름(OpenAI 패키지를 우회하는 방식 대신).
+- `models` 문서: `llama-3.1-8b-instant`가 Llama 계열 중 가장 작고 빠른
+  모델 - 이 작업(단순 재작성)엔 충분하다고 판단해서 선택.
+
+### 적용한 작업
+
+`llm_normalizer.py` 내부 구현만 교체 (함수 시그니처 `normalize_with_llm
+(text, api_key=None, timeout=10.0)`, 반환값, 실패 시 None 폴백 방식은
+전혀 안 바뀜 - `context_parser.py`는 손댈 필요 없었음):
+
+- `import anthropic` -> `from groq import Groq`
+- `ANTHROPIC_API_KEY` -> `GROQ_API_KEY`
+- 모델: `claude-haiku-4-5` -> `llama-3.1-8b-instant`
+- API 호출 형식을 Groq(OpenAI 호환) 스타일로 변경 - system 프롬프트를
+  별도 `system=` 파라미터 대신 `messages` 리스트의 `role: "system"`
+  항목으로, 응답 추출을 `response.content[0].text` 대신
+  `response.choices[0].message.content`로 변경.
+
+`requirements-llm.txt`: `anthropic>=0.40.0` -> `groq>=0.11.0`.
+`.env.example`: `ANTHROPIC_API_KEY` 항목 -> `GROQ_API_KEY` 항목.
+`test_llm_normalizer.py`의 사전 체크 로직도 groq 패키지/GROQ_API_KEY
+기준으로 변경.
+
+### 검증
+
+클라우드 워크스페이스에 `groq` 패키지를 설치해서:
+
+- 패키지는 있는데 키가 없을 때 `None` 반환 확인.
+- 가짜(무효) 키로 호출해서 인증 에러가 나도 예외가 밖으로 안 새고 `None`
+  폴백되는 것 확인.
+- `normalize_with_llm`을 몽키패치해서 성공/실패 시나리오를 각각 재현 -
+  전환 전(Anthropic 버전)과 완전히 동일한 결과(라벨링 포함)가 나오는 것
+  확인. 즉 벤더만 바뀌었고 동작은 동일함.
+
+실제 Groq API 키로 진짜 호출 테스트는 아직 안 함 - 무료 키 발급은 직접
+해야 하는 부분이라 보류 중. 키 설정 후 `test_llm_normalizer.py`로 확인
+예정.

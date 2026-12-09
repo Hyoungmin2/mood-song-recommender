@@ -9,7 +9,8 @@ LLM 정규화 단계(llm_normalizer.py)가 실제로 1단계(substring) 매칭�
 - 마지막 2개는 "아무 개념과도 관련 없는 문장" 네거티브 컨트롤 - LLM이
   억지로 아무 키워드나 끼워맞추지 않는지 확인한다.
 
-실행 전: .env에 ANTHROPIC_API_KEY를 설정해야 함 (.env.example 참고).
+실행 전: .env에 GROQ_API_KEY를 설정해야 함 (.env.example 참고,
+console.groq.com에서 무료로 발급 가능).
 키가 없으면 전부 "스킵됨"으로 표시하고 정직하게 알려준다(거짓 실패 방지).
 """
 import os
@@ -53,18 +54,18 @@ TEST_CASES = [
 
 def already_api_available():
     try:
-        import anthropic  # noqa: F401
+        import groq  # noqa: F401
     except ImportError:
         return False
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    return bool(os.environ.get("GROQ_API_KEY"))
 
 
 def main():
     if not already_api_available():
         print(
-            "ANTHROPIC_API_KEY가 설정되지 않았거나 anthropic 패키지가 "
+            "GROQ_API_KEY가 설정되지 않았거나 groq 패키지가 "
             "설치되지 않음 - 테스트를 건너뜀 (.env.example 참고해서 .env에 "
-            "키를 설정하고 `pip install anthropic`을 먼저 할 것)."
+            "키를 설정하고 `pip install groq`를 먼저 할 것)."
         )
         return
 
