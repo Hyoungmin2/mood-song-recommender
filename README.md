@@ -28,8 +28,9 @@ a like/skip feedback collection feature.
   of the monsoon rain") to semantically similar keywords (optional
   feature — see installation instructions below).
 - **Feedback collection**: Users can like or skip each recommendation,
-  lightly tracked by nickname. This data is intended as training data for
-  the next stage (a feedback-based re-ranking model).
+  lightly tracked by nickname. This data trains the re-ranking model
+  described below, which only activates once enough distinct situations
+  have been collected.
 
 ## Tech Stack
 
@@ -111,9 +112,10 @@ This project was built in four stages.
 3. **stage3**: Built the Streamlit web UI and added like/skip feedback
    collection.
 4. **stage4**: Strengthening the ML components — added embedding-based
-   semantic matching to the context-text parser (in progress); a
-   feedback-based re-ranking model (planned); reviving stage1's K-means
-   as taste clustering (planned); quantitative evaluation (planned).
+   semantic matching to the context-text parser (in progress); trained a
+   feedback-based re-ranking model and gated it behind a feedback-diversity
+   threshold (see below); reviving stage1's K-means as taste clustering
+   (planned); quantitative evaluation (planned).
 
 The full process of discovering problems, identifying root causes,
 evaluating fixes, and re-validating them is logged chronologically in
@@ -154,7 +156,8 @@ rule-based recommendation engine, rather than replacing it.
 
 ## Future Plans
 
-- Train and turn on the re-ranking model described above once feedback
-  diversity is sufficient
+- Let the re-ranking model switch to online (incremental) updates instead
+  of retraining from scratch on each new feedback entry, once the dataset
+  is large enough for that to matter
 - Reusing stage1's K-means for user-taste clustering
 - Quantitative evaluation (e.g., precision@k)
