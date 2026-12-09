@@ -39,6 +39,7 @@ import streamlit as st
 
 from recommend import SongRecommender
 from context_parser import parse_context
+from llm_normalizer import is_llm_available
 import reranker
 
 DATASET_PATH = "data/stage2_dataset.csv"
@@ -158,6 +159,23 @@ T = {
         "en": "Reordered using a model trained on your 👍/👎 feedback (still experimental - see ISSUES.md)",
     },
     "like_prob_caption": {"ko": "취향 점수 {p:.0%}", "en": "taste score {p:.0%}"},
+    "llm_header": {"ko": "🤖 LLM 기반 문장 정규화", "en": "🤖 LLM-based query normalization"},
+    "llm_caption": {
+        "ko": "자유롭게 쓴 문장을 LLM(Groq)이 표준 표현으로 다시 써서 키워드 매칭을 도와요. "
+              "오디오 특징 계산 로직 자체는 바뀌지 않아요 - LLM은 번역기 역할만 해요.",
+        "en": "Rewrites your free-text sentence into standard phrasing with an LLM (Groq) to "
+              "help keyword matching. The audio-feature logic itself doesn't change - the LLM "
+              "only acts as a translator.",
+    },
+    "llm_toggle_label": {"ko": "LLM으로 문장 정규화하기", "en": "Normalize with LLM"},
+    "llm_locked": {
+        "ko": "🔒 사용 불가 (GROQ_API_KEY 미설정) - .env에 키를 설정하면 켤 수 있어요",
+        "en": "🔒 Unavailable (GROQ_API_KEY not set) - set a key in .env to unlock",
+    },
+    "llm_ready": {
+        "ko": "✅ 사용 가능 (Groq API 키 확인됨)",
+        "en": "✅ Available (Groq API key detected)",
+    },
 }
 
 
@@ -448,6 +466,30 @@ with st.sidebar:
     )
     st.session_state["use_rerank"] = use_rerank
 
+    # --- 2026-12-09 추가: LLM 기반 문장 정규화 토글 (조건부 활성화) ---
+    # llm_normalizer.py 참고 - 자유 문장을 LLM(Groq)으로 표준 표현으로
+    # 바꿔서 1단계 substring 매칭이 더 잘 잡게 도와주는 실험적 기능(지금
+    # 기분으로 찾기 탭에만 영향). 재랭킹 토글과 달리 데이터 양이 아니라
+    # "API를 실제로 쓸 수 있는가"(groq 패키지 설치 + GROQ_API_KEY 설정)로
+    # 활성화 여부를 가른다 - 콜드스타트 문제가 없어서 재랭킹처럼 쌓여야
+    # 하는 임계값(threshold) 개념 자체가 없음(llm_normalizer.is_llm_available
+    # 참고).
+    st.divider()
+    st.subheader(t("llm_header"))
+    st.caption(t("llm_caption"))
+    _llm_unlocked = is_llm_available()
+    if _llm_unlocked:
+        st.caption(t("llm_ready"))
+    else:
+        st.caption(t("llm_locked"))
+    use_llm_normalize = st.toggle(
+        t("llm_toggle_label"),
+        value=st.session_state.get("use_llm_normalize", False) and _llm_unlocked,
+        disabled=not _llm_unlocked,
+        key="use_llm_normalize_toggle",
+    )
+    st.session_state["use_llm_normalize"] = use_llm_normalize
+
 tab_song, tab_mood = st.tabs([t("tab_song"), t("tab_mood")])
 
 with tab_song:
@@ -518,7 +560,10 @@ with tab_mood:
             st.warning(t("mood_artist_required_error"))
         else:
             rec = load_recommender()
-            target, matched = parse_context(text, rec.df, lang=st.session_state["lang"])
+            target, matched = parse_context(
+                text, rec.df, lang=st.session_state["lang"],
+                use_llm=st.session_state.get("use_llm_normalize", False),
+            )
             results, note = rec.recommend_by_target(
                 target, top_n=10, artist=artist, lang=st.session_state["lang"]
             )

@@ -79,6 +79,26 @@ def _canonical_concepts():
     return ordered
 
 
+def is_llm_available():
+    """
+    현재 환경에서 LLM 정규화를 실제로 켤 수 있는 "최소 조건"만 빠르게
+    확인한다 (app.py 사이드바 토글을 활성화/비활성화할지 판단하는 용도).
+    groq 패키지가 설치돼 있고 GROQ_API_KEY가 설정돼 있어야 True.
+
+    실제 API 호출이 성공한다는 보장은 아니다 - 네트워크 문제, 레이트리밋,
+    타임아웃 등은 이 함수가 아니라 normalize_with_llm()의 "실패하면 조용히
+    None 반환" 폴백으로 처리된다. 재랭킹 토글의
+    reranker.enough_data_for_rerank()와 같은 역할이지만, 데이터 양이 아니라
+    패키지/키 유무로 판단한다는 점이 다르다 - 이 기능은 콜드스타트 문제가
+    없어서 임계값(threshold) 개념 자체가 없음.
+    """
+    try:
+        import groq  # noqa: F401
+    except ImportError:
+        return False
+    return bool(os.environ.get("GROQ_API_KEY"))
+
+
 def normalize_with_llm(text, api_key=None, timeout=10.0):
     """
     text를 LLM으로 정규화해서 돌려준다. 실패하면 (라이브러리 없음/키 없음/

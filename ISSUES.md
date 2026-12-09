@@ -1628,3 +1628,69 @@ case without the LLM rewrite (see `test_llm_normalizer.py` docstring).
 remaining misses (worst case: behaves exactly like `use_llm=False`),
 is good enough to consider wiring this into `app.py` next, the same way
 the re-ranking model was gated behind a toggle.
+
+## LLM normalization: wired into app.py as a sidebar toggle (2026-12-09)
+
+Connected the Groq-based query normalization step (`llm_normalizer.py`,
+validated separately at 19/22 - see the entry above) to the "Find by mood"
+tab in `app.py`, mirroring the existing re-ranking toggle's pattern.
+
+**What changed**
+
+- `llm_normalizer.py`: added `is_llm_available()` - checks that the `groq`
+  package is importable and `GROQ_API_KEY` is set. This is the gating
+  condition for the new toggle, analogous to `reranker.enough_data_for_rerank()`
+  for the re-ranking toggle. Unlike re-ranking, this feature has no
+  cold-start/data-volume problem, so there's no threshold to grow into -
+  it's simply available or not, based on package/key presence.
+- `app.py`: added a sidebar block (header, caption, locked/ready caption,
+  toggle) right after the existing re-ranking block, following the same
+  structure: `st.toggle(..., disabled=not _llm_unlocked, ...)` persisted to
+  `st.session_state["use_llm_normalize"]`. The "Find by mood" tab's
+  `parse_context(...)` call now passes `use_llm=st.session_state.get("use_llm_normalize", False)`.
+  Default is off, so behavior is unchanged unless a user explicitly enables it
+  (and it's disabled entirely when Groq isn't configured).
+- Added bilingual (`ko`/`en`) strings for the new toggle following the
+  existing `T`/`t()` dict convention (`llm_header`, `llm_caption`,
+  `llm_toggle_label`, `llm_locked`, `llm_ready`).
+- No separate "applied" note was added for this toggle (unlike re-ranking's
+  `rerank_applied_note`). `context_parser.parse_context()` already labels
+  any keyword that only matched through the LLM rewrite as
+  `키워드(LLM정규화:'...')` / `keyword (LLM normalized: '...')` in the
+  "Recognized keywords" line, so a second, separate note would just repeat
+  the same information.
+- Fixed a stale doc reference found while reviewing `context_parser.py`:
+  `parse_context()`'s docstring still described the LLM step as
+  "LLM(Anthropic API, ...)" / "ANTHROPIC_API_KEY" from before the Groq
+  switch, even though the actual implementation has used Groq since the
+  earlier entries in this log. Updated the docstring text only (no logic
+  change) to say "LLM(Groq API, ...)" / "GROQ_API_KEY".
+
+**Verification**
+
+`device_bash` still can't run Streamlit/pandas directly (documented
+limitation), so verification was done in the cloud workspace with
+`streamlit.testing.v1.AppTest`, using the real `recommend.py`, `reranker.py`,
+`context_parser.py`, `build_dataset.py`, and the real `stage2_dataset.csv`
+copied over from the Mac:
+
+1. **Groq unavailable** (no `GROQ_API_KEY`, `groq` package present but key
+   unset in that run): the toggle rendered correctly disabled, the "Find by
+   mood" flow worked exactly as before (matched `['칙칙', '비']` for a
+   weather/mood sentence), and no exception was raised anywhere in the run.
+2. **Groq available**: set a fake `GROQ_API_KEY` and monkeypatched
+   `llm_normalizer.normalize_with_llm` (to avoid a real network call in the
+   test and keep it deterministic) to simulate the model rewriting an
+   unmatched sentence ("오늘 저녁 뭐 먹을지 고민중이야") into one that hits
+   the keyword rules ("비가 와서 기분이 우울해"). Result: toggle rendered
+   enabled, turning it on and clicking "recommend" produced
+   `["우울(LLM정규화:'비가 와서 기분이 우울해')", "비(LLM정규화:'비가 와서 기분이 우울해')"]`
+   in the matched-keywords list, with no exception in either Streamlit run.
+
+Both scenarios confirm the toggle wiring works end-to-end and that the
+existing graceful-degradation behavior (silent fallback when Groq isn't
+configured or a call fails) is preserved through the new UI layer.
+
+Deployed via the established `device_commit_files` + `md5sum` verification
+pattern - all three files (`app.py`, `llm_normalizer.py`, `context_parser.py`)
+matched on the first attempt this time.

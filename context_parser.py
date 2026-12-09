@@ -250,12 +250,12 @@ def parse_context(text, df, use_embedding=True, use_llm=False, lang="ko"):
     use_embedding: True면 1단계(substring) 이후 2단계(임베딩 의미 매칭)도
         시도한다. sentence-transformers가 설치 안 돼있으면 자동으로 1단계
         결과만 반환(에러 없이 조용히 폴백 - 기존 동작 그대로 보존).
-    use_llm: True면 1단계(substring) 매칭 전에 LLM(Anthropic API,
+    use_llm: True면 1단계(substring) 매칭 전에 LLM(Groq API,
         llm_normalizer.py 참고)으로 문장을 한 번 "정규화"해서 표준 표현으로
         바꿔 써보고, 그 결과도 같이 1단계 substring 매칭 대상에 포함시킨다.
         예: "장맛비라 꿀꿀하다" -> LLM이 "비가 와서 기분이 우울해" 같은
         문장을 추가로 만들어주면 "우울" 키워드가 1단계에서 바로 잡힘.
-        ANTHROPIC_API_KEY가 없거나 호출이 실패하면 조용히 건너뛰고 원문만
+        GROQ_API_KEY가 없거나 호출이 실패하면 조용히 건너뛰고 원문만
         사용함(기존 동작과 100% 동일 - 2단계 임베딩과 같은 폴백 패턴).
         2단계(임베딩)는 이미 계산된(calibrate_embedding_threshold.py로
         실측한) threshold가 원문 단일 문장 기준이라, LLM 정규화 문장을
