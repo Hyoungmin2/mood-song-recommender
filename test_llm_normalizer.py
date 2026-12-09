@@ -19,6 +19,7 @@ import pandas as pd
 from dotenv import load_dotenv
 
 import context_parser
+import llm_normalizer
 from llm_normalizer import normalize_with_llm
 
 load_dotenv()
@@ -73,8 +74,18 @@ def main():
 
     passed, failed = 0, []
     for text, acceptable in TEST_CASES:
+        # API는 케이스당 딱 한 번만 호출한다. parse_context(use_llm=True)가
+        # 내부에서 normalize_with_llm을 다시 호출하면 (요청이 완전히
+        # 결정론적이지 않을 수 있어서) 화면에 보여준 결과랑 실제 매칭에 쓰인
+        # 결과가 서로 달라질 수 있어서, 호출 결과를 캐싱해서 재사용하도록
+        # 일시적으로 몽키패치함.
         llm_text = normalize_with_llm(text)
-        _, matched = context_parser.parse_context(text, df, use_embedding=False, use_llm=True)
+        original_normalize = llm_normalizer.normalize_with_llm
+        llm_normalizer.normalize_with_llm = lambda *args, **kwargs: llm_text
+        try:
+            _, matched = context_parser.parse_context(text, df, use_embedding=False, use_llm=True)
+        finally:
+            llm_normalizer.normalize_with_llm = original_normalize
 
         matched_keywords = set()
         for label in matched:

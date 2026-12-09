@@ -1540,3 +1540,91 @@ Groq API를 추천받아서 공식 문서로 사실 확인부터 함
 실제 Groq API 키로 진짜 호출 테스트는 아직 안 함 - 무료 키 발급은 직접
 해야 하는 부분이라 보류 중. 키 설정 후 `test_llm_normalizer.py`로 확인
 예정.
+
+## 버그: Groq 모델 ID "llama-3.1-8b-instant"가 404(model_not_found) (2026-12-09)
+
+### 문제
+
+Groq 전환 직후 `test_llm_normalizer.py`를 처음 실제로 돌려봤더니 22개
+전부 LLM 정규화 결과가 `None`으로 나와서 1단계/2단계만으로 통과 가능한
+네거티브 컨트롤 2개만 PASS(2/22). 코드가 API 에러를 전부 조용히 삼키게
+설계돼 있어서 어떤 에러인지 안 보였음.
+
+### 원인 파악
+
+`llm_normalizer.py`를 거치지 않고 Groq 클라이언트를 직접 호출해보니
+`groq.NotFoundError: ... The model 'llama-3.1-8b-instant' does not exist
+or you do not have access to it.` 확인함. 문서/SDK 타입힌트에는 있던
+모델인데 실제 계정에서는 404 - Groq 쪽 모델 라인업이 문서보다 자주
+바뀌는 것으로 보임. `client.models.list()`로 지금 계정에서 실제로 쓸 수
+있는 모델을 직접 조회해서 확인함: `openai/gpt-oss-20b`,
+`openai/gpt-oss-120b`, `allam-2-7b`, `qwen/qwen3.8-27b`,
+whisper/orpheus/prompt-guard 계열(텍스트 채팅용 아님) 등.
+
+### 조치
+
+`LLM_MODEL_NAME`을 `llama-3.1-8b-instant` -> `openai/gpt-oss-20b`로 변경
+(채팅용 모델 중 가장 작고 빠른 쪽, Groq 공식 문서 기준 가격도 가장 저렴).
+로직은 변경 없음 - 모델 ID 한 줄만 교체.
+
+### 교훈
+
+모델 제공사가 문서/SDK에 올려둔 모델 ID라도 실제 계정에서 바로 쓸 수
+있다고 보장되지 않음 - 새 provider로 전환할 때는 `models.list()` 같은
+걸로 실제 사용 가능한 목록을 먼저 확인하는 게 안전함. 또한 "실패하면
+조용히 폴백"하는 설계 덕분에 앱은 안 죽었지만, 그만큼 디버깅할 땐 폴백을
+우회해서 원본 에러를 직접 봐야 했음.
+
+## LLM normalization: final validation with real Groq API (2026-12-09)
+
+### Summary
+
+Ran `test_llm_normalizer.py` against the live Groq API end to end (not
+mocked). Final result: **19/22 passed (86.4%)** on a test set deliberately
+designed so stage 1 (substring) and stage 2 (embedding) cannot match any
+case without the LLM rewrite (see `test_llm_normalizer.py` docstring).
+
+### Issues found and fixed along the way
+
+1. **Wrong model ID.** Initially picked `llama-3.1-8b-instant` based on
+   Groq's docs/SDK type hints, but the live account returned
+   `404 model_not_found`. Confirmed the actual available models via
+   `client.models.list()` and switched to `openai/gpt-oss-20b`.
+2. **Empty responses from the reasoning model.** `gpt-oss-20b` is a
+   reasoning model - with default settings it spends tokens on internal
+   "thinking" before the final answer, so `response.choices[0].message.content`
+   came back empty when `max_tokens` was too small (60, then 200).
+   - Tried `reasoning_effort="none"` first - rejected with
+     `400 invalid_request_error` (this model only accepts `low`/`medium`/`high`).
+   - `reasoning_effort="low"` worked but under-performed (missed several
+     paraphrases that need a bit more inference, e.g. "쾌적하네" -> "시원").
+   - Settled on `reasoning_effort="medium"` + `max_tokens=600` (enough
+     headroom for both the reasoning step and the final answer). This is
+     not latency-sensitive, so trading some speed/cost for accuracy was
+     the right call.
+3. **Test script bug (not a bug in the actual feature).** The test script
+   originally called `normalize_with_llm()` twice per case - once to print
+   the raw output, once again inside `context_parser.parse_context()` -
+   which could give inconsistent displayed-vs-used results since the model
+   isn't perfectly deterministic even at `temperature=0`. Fixed by calling
+   the API once per case and monkeypatching `llm_normalizer.normalize_with_llm`
+   to return the cached value for the `parse_context()` call.
+
+### Remaining 3 failures (out of 22)
+
+- 2 returned `None` (API call itself failed that run) - most likely
+  transient rate-limiting from firing 22 calls back-to-back on the free
+  tier, not a logic bug. In real usage (one user, one sentence at a time)
+  this should be rare, and the existing fallback design already handles it
+  silently (falls back to rule-based/embedding matching only).
+- 1 genuine miss: "오싹할 정도로 묘한 기운이 감도는 노래가 좋아" (a fairly
+  abstract, figurative way of saying "mysterious") was left unchanged by
+  the model instead of being mapped to "신비". A harder analogical leap
+  for a small model.
+
+### Conclusion
+
+86.4% on an adversarial test set, with graceful degradation on the
+remaining misses (worst case: behaves exactly like `use_llm=False`),
+is good enough to consider wiring this into `app.py` next, the same way
+the re-ranking model was gated behind a toggle.

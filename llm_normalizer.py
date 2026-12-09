@@ -25,8 +25,8 @@ LLM은 그 로직에 끼어들어 특징값을 직접 정하지 않고, 오직 "
 처음엔 Anthropic API(claude-haiku-4-5)로 설계했는데, 실제로 쓰려면 최소
 $5 선불 크레딧 결제가 필요했음. 이 작업은 "짧은 문장 하나를 표준 표현으로
 바꿔 말해주는" 가벼운 작업이라 굳이 유료로 할 필요가 없다고 판단해서,
-카드 등록 없이 무료로 쓸 수 있는 Groq API(OpenAI 호환, Llama 계열 오픈소스
-모델)로 바꿈. 무료 한도를 넘겨도 과금되는 게 아니라 429 에러만 돌아옴
+카드 등록 없이 무료로 쓸 수 있는 Groq API(OpenAI 호환, 오픈소스 가중치
+모델을 호스팅)로 바꿈. 무료 한도를 넘겨도 과금되는 게 아니라 429 에러만 돌아옴
 (Groq 공식 문서 확인함 - ISSUES.md 참고). 로직/인터페이스(normalize_with_llm
 함수 시그니처, 반환값, 실패 시 폴백 방식)는 전혀 바뀌지 않았고 내부 구현만
 교체됨.
@@ -44,7 +44,11 @@ load_dotenv()
 
 # 작고 빠른 모델 사용 - 이 단계는 "표현 바꿔 말하기" 정도의 단순 작업이라
 # 크고 비싼 모델이 필요 없음. Groq가 모델을 교체/폐기하면 여기만 바꾸면 됨.
-LLM_MODEL_NAME = "llama-3.1-8b-instant"
+# 2026-12-09: 처음 고른 "llama-3.1-8b-instant"가 실제 계정에서 404(model_not_found)
+# 나는 걸 발견함 - Groq 쪽 모델 라인업이 문서보다 더 자주 바뀌는 것으로 보여서,
+# 실제 계정에서 client.models.list()로 지금 쓸 수 있는 모델을 직접 조회해서
+# 그중 채팅용 소형 모델인 "openai/gpt-oss-20b"로 교체함(ISSUES.md 참고).
+LLM_MODEL_NAME = "openai/gpt-oss-20b"
 
 # 사용자 입력이 비정상적으로 길 경우를 대비한 안전장치 (오남용 방지).
 MAX_INPUT_CHARS = 300
@@ -100,8 +104,17 @@ def normalize_with_llm(text, api_key=None, timeout=10.0):
         client = Groq(api_key=key)
         response = client.chat.completions.create(
             model=LLM_MODEL_NAME,
-            max_tokens=60,
+            max_tokens=600,
             temperature=0,
+            # gpt-oss 계열은 "추론(reasoning)" 모델이라, reasoning_effort를
+            # 낮추지 않으면 내부적으로 생각하는 토큰이 max_tokens를 다
+            # 써버려서 정작 최종 답변(content)이 빈 문자열로 나오는 문제가
+            # 있었음(ISSUES.md 참고). "none"은 이 모델에서 400 에러가 나서
+            # (low/medium/high만 허용) 처음엔 "low"로 설정했는데, "low"에선
+            # 좀 더 깊은 유추가 필요한 파라프레이즈(예: "쾌적하네" -> "시원")를
+            # 못 잡는 경우가 있어서 "medium"으로 올림 - 응답 속도가 중요한
+            # 기능이 아니라 토큰을 좀 더 쓰더라도 정확도를 택함.
+            reasoning_effort="medium",
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT.format(concepts=", ".join(concepts))},
                 {"role": "user", "content": truncated},
