@@ -34,6 +34,11 @@ a like/skip feedback collection feature.
   threshold alone would miss. See
   [LLM-Based Query Normalization](#llm-based-query-normalization) below for
   the design and evaluation.
+- **Agentic tool-calling mode**: A third "Auto (AI picks)" tab lets an LLM
+  (Groq, native tool calling/function calling) decide on its own whether a
+  free-form sentence should go to the song-based or mood-based
+  recommender, and extracts the arguments for whichever one it picks. See
+  [Agentic Tool-Calling Routing](#agentic-tool-calling-routing) below.
 - **Feedback collection**: Users can like or skip each recommendation,
   lightly tracked by nickname. This data trains the re-ranking model
   described below, which only activates once enough distinct situations
@@ -55,6 +60,7 @@ stage2/
 ├── recommend.py                    # Recommendation engine (song-based / context-based)
 ├── context_parser.py               # Natural-language sentence -> target audio-feature values
 ├── llm_normalizer.py                # Optional LLM-based query normalization (Groq)
+├── llm_agent.py                     # Agentic tool-calling router (Groq): picks song-based vs. mood-based recommendation
 ├── reranker.py                     # Feedback-trained re-ranking model (gated behind feedback diversity)
 ├── train_reranker.py               # Offline experiment script for the re-ranking model
 ├── calibrate_embedding_threshold.py# Script for validating the embedding-match threshold
@@ -62,6 +68,8 @@ stage2/
 ├── test_llm_normalizer.py          # Validates normalize_with_llm() against real paraphrase inputs
 ├── test_llm_error_handling.py      # Validates graceful fallback when the Groq API fails
 ├── test_llm_pipeline_eval.py       # End-to-end evaluation of the full mood-matching pipeline
+├── test_llm_agent_error_handling.py # Validates graceful fallback when tool-calling fails or returns malformed output
+├── test_llm_agent_routing_eval.py  # Evaluates whether the agent picks the right tool for real inputs
 ├── requirements.txt                # Core dependencies
 ├── requirements-embedding.txt      # Optional dependencies for embedding-based matching (heavy)
 ├── requirements-llm.txt            # Optional dependencies for LLM-based query normalization
@@ -234,6 +242,73 @@ using an LLM, so the existing matching logic can pick it up unchanged.
   including the paraphrases that only resolve through the LLM rewrite
   (exercise, rainy/gloomy, breeze, slang-for-sad) and the long-input
   truncation-safety case. See `ISSUES.md` for the full run output.
+
+## Agentic Tool-Calling Routing
+
+The "Find by song" and "Find by mood" tabs above require the user to pick
+the right tab themselves. `llm_agent.py` adds a third mode ("Auto (AI
+picks)") where the LLM decides, on its own, which of the two underlying
+recommendation functions to call, and extracts the arguments for it from
+one free-form sentence — real agentic tool calling / function calling via
+Groq's native tool-use API, not a prompt that just asks the model to
+output structured text.
+
+- **How it routes**: `llm_agent.TOOLS` defines two JSON-Schema function
+  specs, `find_similar_song(title, artist)` and `search_by_mood(mood_text,
+  artist)`, matching the two existing, already-tested entry points
+  (`SongRecommender.recommend` and `context_parser.parse_context` →
+  `SongRecommender.recommend_by_target`). `route_with_llm()` sends the
+  user's sentence to Groq with `tools=TOOLS, tool_choice="required"`, reads
+  back whichever single tool call the model makes (`gpt-oss-20b` supports
+  tool use but not parallel tool calls, which is fine here since the model
+  only ever needs to pick one), and parses its JSON arguments.
+- **Design rationale — same hallucination boundary as the normalization
+  step**: the LLM's only two possible actions are "call
+  `find_similar_song` with these arguments" or "call `search_by_mood` with
+  these arguments." It cannot set audio-feature deltas, cannot invent a
+  third function, and never touches the recommendation math — every tool
+  call still flows through the same deterministic `recommend.py` /
+  `context_parser.py` code the manual tabs use. The agentic layer only
+  automates *which* existing, already-validated function runs and *what
+  arguments* it gets — not what it does once called.
+- **Graceful degradation, verified not assumed**: `route_with_llm()`
+  returns `None` — rather than raising — on every failure mode: missing
+  `groq` package, missing API key, rate limiting, connection errors,
+  server errors, timeouts, the model not calling any tool, the model
+  naming an unrecognized tool, malformed (non-JSON or non-object)
+  arguments, and missing or blank required fields (`title` /
+  `mood_text`). `test_llm_agent_error_handling.py` mocks all of these
+  (plus a positive-control case, to make sure a "that always returns None"
+  bug couldn't pass the suite by accident) and asserts `route_with_llm()`
+  never throws. When routing fails, the UI shows a plain message pointing
+  the user back at the two manual tabs instead of silently doing nothing.
+- **Evaluation**: `test_llm_agent_routing_eval.py` runs 25 realistic
+  Korean inputs against the live Groq API (12 that name a specific
+  song/artist and should route to `find_similar_song`, 13 that describe a
+  mood/weather/activity with no real song named and should route to
+  `search_by_mood`), plus 5 robustness-only cases (gibberish, whitespace,
+  an unrelated question, a prompt-injection attempt, a one-word input)
+  that aren't expected to route anywhere in particular but must never
+  crash or return an unrecognized tool name. The set is deliberately
+  adversarial, not just easy cases: 13 of the 25 routing cases pair a real
+  song title or a named artist with mood/vibe words that could be mistaken
+  for the deciding signal (e.g. a mood phrase first, a real title later;
+  or an artist named with no actual title present), so the only reliable
+  signal the router can use is whether a real song title appears at all.
+  **Result (run against the live Groq API, 2026-12-11): all 25 routing
+  cases passed (12 originally-easy + 13 newly-added ambiguous ones), and
+  all 5 robustness cases passed — 30/30 overall.** The first run (against
+  the original 12-case set) actually caught a real routing bug — a mood
+  description phrased as "\<mood\>, find it among \<artist\>'s songs" was
+  misrouted to `find_similar_song` with the mood text mistaken for a song
+  title. Fixed by tightening the tool descriptions and system prompt to
+  require an actual song title (not a mood/weather phrase) before routing
+  to `find_similar_song`, and by raising `reasoning_effort` from `"low"`
+  to `"medium"`; the fix was confirmed on re-run, then the eval was
+  expanded from 12 to 25 routing cases (adding cases shaped like the exact
+  pattern that failed, plus others) to make sure the fix generalized
+  rather than just patching the one known case. See `ISSUES.md` for the
+  full before/after.
 
 ## Future Plans
 

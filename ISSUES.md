@@ -1844,3 +1844,210 @@ entry) and the original `normalize_with_llm()`-only evaluation (19/22),
 rounds out the test coverage for this feature: isolated normalization
 behavior, full-pipeline behavior on real inputs, and behavior when the
 API fails.
+
+
+## Data pipeline: profiled `build_dataset.py`'s cleaning/dedup speed (2026-12-11)
+
+Had not previously measured actual runtime for the raw-to-clean dataset
+pipeline (`load_raw_dataset()` + `stratified_sample()`), only the
+row-count reduction. Profiled each stage separately (`read_csv`,
+`dropna`, exact-match `drop_duplicates`, `drop_duplicate_editions`
+fuzzy-title dedup, the `popularity>=40` filter, `stratified_sample`)
+over 5 runs on the full 114,000-row raw CSV:
+
+```
+run   read_csv  dropna  dedup_exact  dedup_edition  pop_filter  strat_sample  total
+0        0.363   0.049        0.050          0.194       0.006         0.000   0.662
+1        0.277   0.026        0.041          0.170       0.008         0.004   0.525
+2        0.288   0.050        0.058          0.205       0.008         0.004   0.614
+3        0.319   0.028        0.044          0.182       0.008         0.004   0.585
+4        0.297   0.029        0.048          0.184       0.011         0.006   0.575
+
+raw rows: 114,000 -> after dropna+exact dedup: 81,343 -> after
+drop_duplicate_editions: 80,136 -> after popularity>=40 filter (final,
+since n_per_genre=None): 33,506
+
+median total: 0.585s, fastest: 0.525s (~195k rows/sec at the median)
+```
+
+`drop_duplicate_editions()` (the fuzzy title-normalization dedup added
+2026-09-03) is the single most expensive stage after `read_csv` itself,
+at roughly a third of total pipeline time - expected, since it's the
+only stage doing a Python-level `.apply()` (regex title normalization)
+rather than a fully vectorized pandas operation.
+
+Caveat: measured in the cloud sandbox used for this session, not on the
+Mac the pipeline normally runs on, with the OS file cache already warm
+from the 5 repeated runs. Treat the absolute number as an order-of-magnitude
+estimate rather than an exact benchmark; the script used
+(`sys.path`-based import of `load_raw_dataset`/`stratified_sample` from
+`build_dataset.py`, wrapping each stage in `time.perf_counter()`) can be
+rerun locally for an exact figure if needed.
+
+Separately, re-confirming a pre-existing, already-documented optimization
+(see `build_dataset.py`'s module docstring, same 2026-09-03 change): the
+switch from a fixed per-genre sampling cap to no cap at all was driven by
+the observation that 26 genres had 500+ popularity>=40 candidates, meaning
+up to 70% of each such genre's candidates were previously discarded at
+random before `recommend.py` ever saw them.
+
+
+## Agentic tool-calling router added (llm_agent.py, 2026-12-11)
+
+Added a third recommendation mode: instead of the user picking "Find by
+song" or "Find by mood" themselves, a new `llm_agent.py` module sends the
+user's free-form sentence to Groq with native tool calling (`tools=`,
+`tool_choice="required"`) and lets the model pick exactly one of two
+JSON-Schema function specs - `find_similar_song(title, artist)` or
+`search_by_mood(mood_text, artist)` - and extract that function's
+arguments. The two tools map directly onto the two already-existing,
+already-tested entry points (`SongRecommender.recommend` and
+`context_parser.parse_context` -> `SongRecommender.recommend_by_target`),
+so the actual recommendation math is untouched; only the routing decision
+(which function, with what arguments) is now automated instead of manual.
+
+Confirmed via Groq's docs that the model already in use
+(`openai/gpt-oss-20b`) supports tool use (does not support parallel tool
+calls, which doesn't matter here since this router only ever needs to pick
+one tool).
+
+Kept the same hallucination boundary as `llm_normalizer.py`'s design: the
+LLM can only choose between two pre-defined, schema-constrained actions,
+never write a third function or touch feature deltas directly, and every
+failure mode (missing package, missing key, rate limit, connection error,
+server error, timeout, no tool call made, unrecognized tool name,
+non-JSON/non-object arguments, missing or blank required fields) is caught
+inside `route_with_llm()` and turned into a plain `None` - the app then
+shows a message pointing back at the two manual tabs instead of silently
+failing.
+
+Wired a third Streamlit tab ("Auto (AI picks)") into `app.py` that calls
+`route_with_llm()` and dispatches to the matching existing code path,
+reusing `render_result_cards()` / `apply_rerank_if_enabled()` exactly as
+the other two tabs do.
+
+Wrote `test_llm_agent_error_handling.py`: mocks every failure mode above
+(using the real `groq` exception classes, same pattern as
+`test_llm_error_handling.py`) plus one positive-control case per tool (to
+rule out a "this always returns None" bug trivially passing the suite).
+All 19 tests pass locally against the real `groq` package (mocked
+client, no network) - verified in the cloud sandbox before pushing to the
+repo.
+
+Wrote `test_llm_agent_routing_eval.py`: 6 song-based + 6 mood-based real
+Korean inputs, plus 5 robustness-only inputs (gibberish, whitespace, an
+unrelated question, a prompt-injection attempt asking the model to call
+a tool with an attacker-chosen argument value, a one-word input). This one
+needs the live Groq API and GROQ_API_KEY, so it has to be run from a real
+terminal (same constraint as `test_llm_pipeline_eval.py`) - results
+pending, to be filled in here and in README.md once run.
+
+
+## Agentic tool-calling router: first real eval run, one routing miss found and fixed (2026-12-11)
+
+Ran both new test files for real (macOS terminal, Python 3.9.0, pytest
+8.4.2):
+
+```
+python3 -m pytest -v test_llm_agent_error_handling.py
+=> 19 passed in 1.96s
+
+python3 -m pytest -v test_llm_agent_routing_eval.py
+=> 16 passed, 1 failed in 6.56s
+```
+
+All 19 mocked failure-mode tests passed (same result as the dry run in
+the cloud sandbox). Of the 17 live-API routing cases, 16/17 passed; one
+failed:
+
+```
+[paraphrase_mood_with_artist] routed to 'find_similar_song' instead of
+'search_by_mood'
+  input: "장맛비라 꿀꿀하다, 방탄소년단 노래 중에 찾아줘"
+  arguments returned: {"title": "장맛비라 꿀꿀하다", "artist": "방탄소년단"}
+```
+
+The input is a mood paraphrase ("it's monsoon season, feeling blah") with
+no real song name, asking to search "within BTS's songs" - but the model
+took the mood phrase itself as a literal `title` and called
+`find_similar_song`. Likely cause: "find it among <artist>'s songs" reads
+surface-level similar to "find something similar to this song by
+<artist>," and neither the tool descriptions nor the system prompt
+explicitly ruled that pattern out.
+
+Fix applied (`llm_agent.py`):
+1. `find_similar_song`'s description and its `title` parameter description
+   now explicitly require the title to be a real, existing song name (a
+   proper noun) and explicitly forbid a mood/weather/feeling phrase being
+   used as a title.
+2. `search_by_mood`'s description now explicitly covers the "<mood
+   description>, find it among <artist>'s songs" pattern as belonging to
+   it, not to `find_similar_song`, even when an artist is named.
+3. `SYSTEM_PROMPT` now states the decision rule directly: route to
+   `find_similar_song` only if an actual song title appears in the
+   sentence; otherwise, even with an artist named, always route to
+   `search_by_mood`.
+4. `reasoning_effort` raised from `"low"` to `"medium"` - same adjustment
+   `llm_normalizer.py` needed earlier for paraphrases that need deeper
+   inference (see the 2026-12-09 entries above).
+
+All 19 error-handling tests still pass after this change (re-verified in
+the cloud sandbox, mocked, no network). Re-running the 17-case live eval
+to confirm the fix and get a final pass rate is the next step.
+
+
+## Agentic tool-calling router: fix confirmed, final eval result (2026-12-11)
+
+Re-ran the live-API routing eval after the prompt/description fix above:
+
+```
+python3 -m pytest -v test_llm_agent_routing_eval.py
+=> 17 passed in 28.18s
+```
+
+All 17 cases pass, including `paraphrase_mood_with_artist` (the one that
+previously misrouted to `find_similar_song`) - it now correctly routes to
+`search_by_mood`. Combined with the unchanged error-handling suite:
+
+**Final result: 12/12 (100%) routing-accuracy cases (6 song-based, 6
+mood-based) passed, 5/5 (100%) robustness cases passed, 19/19 (100%)
+mocked failure-mode tests passed** - one real routing bug was found on the
+first run, root-caused, fixed by tightening the tool descriptions and
+system prompt (not by cherry-picking an easier test case), and confirmed
+fixed on re-run.
+
+Updated README.md's "Agentic Tool-Calling Routing" section with this
+final number (previously left as a TODO placeholder pending this run).
+
+
+## Agentic tool-calling router: expanded eval with ambiguous cases (2026-12-11)
+
+Feedback (from an external resume/job-posting checklist review) on the
+first eval pushed back on citing "100% across a 12-case eval" as a resume
+number - a small N with a clean 100% reads as cherry-picked rather than
+rigorous, and the original 12 cases were all fairly easy (6 song-based, 6
+mood-based, none deliberately adversarial). Addressed this by expanding
+the eval rather than just softening the wording: added 13 new cases
+designed so that "does a real song title appear in the sentence" is the
+*only* valid signal - 6 song-based cases where a real title is present
+alongside mood/vibe words that could be mistaken for the deciding signal
+(e.g. "잔잔한 노래 말고, Autumn Leaves 피아노 버전 같은 곡" - a mood word
+first, but a real title follows), and 7 mood-based cases where an artist
+is named but no title is - the same surface pattern
+("<mood>, find it among <artist>'s songs") as the one real bug found
+during the first run.
+
+Result against the live Groq API:
+
+```
+python3 -m pytest -v test_llm_agent_routing_eval.py
+=> 30 passed in 63.54s
+```
+
+**All 25 routing cases passed (12 originally-easy + 13 newly-added
+ambiguous ones), and all 5 robustness cases passed - 30/30 overall,
+with no new failures from the harder cases.** Updated README.md with
+this final number, replacing the earlier 12-case figure. Chose "passed
+all 25 routing cases (13 deliberately ambiguous)" rather than a bare
+"100%" for the resume bullet, per the same feedback, since the N and the
+case design now carry the credibility rather than the percentage alone.

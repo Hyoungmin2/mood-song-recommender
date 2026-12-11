@@ -40,6 +40,7 @@ import streamlit as st
 from recommend import SongRecommender
 from context_parser import parse_context
 from llm_normalizer import is_llm_available
+from llm_agent import is_agent_available, route_with_llm
 import reranker
 
 DATASET_PATH = "data/stage2_dataset.csv"
@@ -175,6 +176,49 @@ T = {
     "llm_ready": {
         "ko": "✅ 사용 가능 (Groq API 키 확인됨)",
         "en": "✅ Available (Groq API key detected)",
+    },
+    "tab_agent": {"ko": "🤖 자동으로 찾기", "en": "🤖 Auto (AI picks)"},
+    "agent_subheader": {
+        "ko": "한 문장만 적으면 AI가 알아서 판단해요",
+        "en": "Describe what you want - the AI decides how",
+    },
+    "agent_caption": {
+        "ko": "LLM(Groq)이 tool calling(function calling)으로 '곡 기반 추천'과 '무드 기반 "
+              "추천' 중 어떤 함수를 호출할지 스스로 고르고, 그 함수에 넘길 인자(제목/아티스트 "
+              "또는 무드 설명)까지 추출해요. 오디오 특징 계산 로직 자체는 그대로예요 - LLM은 "
+              "어떤 도구를 쓸지와 인자만 정하고, 추천 로직은 전혀 거치지 않아요.",
+        "en": "The LLM (Groq) uses tool calling/function calling to decide, on its own, whether "
+              "to call the song-based or mood-based recommender - and extracts the arguments "
+              "for it (title/artist, or a mood description). The audio-feature logic itself is "
+              "unchanged - the LLM only picks the tool and its arguments, never the recommendation "
+              "logic.",
+    },
+    "agent_locked": {
+        "ko": "🔒 사용 불가 (GROQ_API_KEY 미설정) - .env에 키를 설정하면 켤 수 있어요",
+        "en": "🔒 Unavailable (GROQ_API_KEY not set) - set a key in .env to unlock",
+    },
+    "agent_text_label": {
+        "ko": "원하는 걸 자유롭게 한 문장으로 적어보세요",
+        "en": "Describe what you want in one free sentence",
+    },
+    "agent_text_placeholder": {
+        "ko": "예: bad guy랑 비슷한 곡 추천해줘 / 비오고 기분 칙칙해, 아이유 느낌으로",
+        "en": "예: bad guy랑 비슷한 곡 추천해줘 / 비오고 기분 칙칙해, 아이유 느낌으로",
+    },
+    "agent_button": {"ko": "AI가 알아서 찾기", "en": "Let AI decide"},
+    "agent_routing_failed": {
+        "ko": "자동 판단에 실패했어요 (API 오류 또는 네트워크 문제) - 위의 '곡으로 찾기'/"
+              "'기분으로 찾기' 탭을 대신 써보세요.",
+        "en": "Automatic routing failed (API error or network issue) - try the 'Find by song' / "
+              "'Find by mood' tabs instead.",
+    },
+    "agent_routed_song": {
+        "ko": "🔧 '곡 기반 추천'으로 판단함 → 제목: '{title}'{artist_part}",
+        "en": "🔧 Routed to song-based recommendation → title: '{title}'{artist_part}",
+    },
+    "agent_routed_mood": {
+        "ko": "🔧 '무드 기반 추천'으로 판단함 → 무드: '{mood_text}'{artist_part}",
+        "en": "🔧 Routed to mood-based recommendation → mood: '{mood_text}'{artist_part}",
     },
 }
 
@@ -490,7 +534,7 @@ with st.sidebar:
     )
     st.session_state["use_llm_normalize"] = use_llm_normalize
 
-tab_song, tab_mood = st.tabs([t("tab_song"), t("tab_mood")])
+tab_song, tab_mood, tab_agent = st.tabs([t("tab_song"), t("tab_mood"), t("tab_agent")])
 
 with tab_song:
     st.subheader(t("song_subheader"))
@@ -586,4 +630,98 @@ with tab_mood:
             st.caption(t("rerank_applied_note"))
         render_result_cards(
             st.session_state["mood_results"], "mood", st.session_state["mood_context"], user_id
+        )
+
+with tab_agent:
+    # --- 2026-12-11 추가: agentic tool calling 탭 ---
+    # 위 두 탭(곡으로 찾기/기분으로 찾기)은 "어떤 함수를 호출할지"를 사람이
+    # 탭으로 직접 고른다. 이 탭은 그 선택 자체를 LLM(Groq, 네이티브 tool
+    # calling)에게 맡긴다 - llm_agent.route_with_llm()이 한 문장을 보고
+    # find_similar_song/search_by_mood 중 하나를 고르고 인자까지 뽑으면,
+    # 그 결과를 아래에서 기존 rec.recommend()/parse_context()+
+    # rec.recommend_by_target()에 그대로 넘긴다 (ISSUES.md 참고). 추천
+    # 로직 자체는 한 글자도 바뀌지 않음 - 라우팅만 자동화됨.
+    st.subheader(t("agent_subheader"))
+    st.caption(t("agent_caption"))
+    _agent_unlocked = is_agent_available()
+    if not _agent_unlocked:
+        st.caption(t("agent_locked"))
+
+    agent_text = st.text_input(
+        t("agent_text_label"),
+        placeholder=t("agent_text_placeholder"),
+        key="agent_text",
+        disabled=not _agent_unlocked,
+    )
+
+    if st.button(t("agent_button"), type="primary", disabled=not _agent_unlocked):
+        routed = route_with_llm(agent_text)
+        st.session_state["agent_routed"] = routed
+
+        if routed is None:
+            st.session_state["agent_results"] = None
+            st.session_state["agent_error"] = t("agent_routing_failed")
+        else:
+            rec = load_recommender()
+            tool = routed["tool"]
+            args = routed["arguments"]
+
+            if tool == "find_similar_song":
+                title = str(args.get("title") or "")
+                artist = str(args.get("artist") or "").strip() or None
+                results, error, note = rec.recommend(
+                    title, artist, top_n=10, lang=st.session_state["lang"],
+                )
+                reranked = False
+                if error is None:
+                    results, reranked = apply_rerank_if_enabled(results, rec)
+                st.session_state["agent_results"] = results
+                st.session_state["agent_error"] = error
+                st.session_state["agent_note"] = note
+                st.session_state["agent_matched"] = None
+                st.session_state["agent_reranked"] = reranked
+                st.session_state["agent_context"] = f"agent_song:{title}|artist:{artist}"
+            else:  # search_by_mood
+                mood_text = str(args.get("mood_text") or "")
+                artist = str(args.get("artist") or "").strip() or None
+                target, matched = parse_context(
+                    mood_text, rec.df, lang=st.session_state["lang"],
+                    use_llm=st.session_state.get("use_llm_normalize", False),
+                )
+                results, note = rec.recommend_by_target(
+                    target, top_n=10, artist=artist, lang=st.session_state["lang"]
+                )
+                results, reranked = apply_rerank_if_enabled(results, rec)
+                st.session_state["agent_results"] = results
+                st.session_state["agent_error"] = None
+                st.session_state["agent_note"] = note
+                st.session_state["agent_matched"] = matched
+                st.session_state["agent_reranked"] = reranked
+                st.session_state["agent_context"] = f"agent_mood:{mood_text}|artist:{artist}"
+
+    routed = st.session_state.get("agent_routed")
+    if routed:
+        args = routed["arguments"]
+        artist_val = str(args.get("artist") or "").strip()
+        artist_part = f" / {artist_val}" if artist_val else ""
+        if routed["tool"] == "find_similar_song":
+            st.caption(t("agent_routed_song", title=args.get("title", ""), artist_part=artist_part))
+        else:
+            st.caption(t("agent_routed_mood", mood_text=args.get("mood_text", ""), artist_part=artist_part))
+
+    if st.session_state.get("agent_error"):
+        st.error(st.session_state["agent_error"])
+    elif st.session_state.get("agent_results") is not None:
+        agent_matched = st.session_state.get("agent_matched")
+        if agent_matched is not None:
+            if not agent_matched:
+                st.info(t("no_keywords_matched"))
+            else:
+                st.write(t("matched_keywords", keywords=", ".join(agent_matched)))
+        if st.session_state.get("agent_note"):
+            st.info(st.session_state["agent_note"])
+        if st.session_state.get("agent_reranked"):
+            st.caption(t("rerank_applied_note"))
+        render_result_cards(
+            st.session_state["agent_results"], "agent", st.session_state["agent_context"], user_id
         )
